@@ -1,24 +1,32 @@
 #!/bin/bash
 # Etapa 2: liga o .bc no RetroArch do EmulatorJS e empacota ppsspp-thread-wasm.data em /out/<nome>.
-# Uso: link.sh <nome> [profiling] [minasync] [jit]
+# Uso: link.sh <nome> [profiling] [minasync] [jit] [cheevos]
 #   profiling: mantém os nomes das funções no wasm (o código é o mesmo), para perfilar.
 #   minasync:  Asyncify só no laço principal (MIN_ASYNC), em vez de em quase todo o wasm.
+#   cheevos:   conquistas ao vivo do RetroAchievements (ponte ejs_cheevos.c de emuflow-link-cores/rcheevos,
+#              montada em /cheevos).
 set -euo pipefail
 NAME=$1; shift
-PROFILING=0; JIT=0; EJS_ASYNC=1; EXTRA_MAKE=""
+PROFILING=0; JIT=0; CHEEVOS=0; EJS_ASYNC=1; EXTRA_MAKE=""
 for opt in "$@"; do
   case "$opt" in
     profiling) PROFILING=1 ;;
     jit) JIT=1 ;;
+    cheevos) CHEEVOS=1 ;;
     minasync) EJS_ASYNC=0; EXTRA_MAKE="$EXTRA_MAKE MIN_ASYNC=1" ;;
     *) echo "opção desconhecida: $opt"; exit 1 ;;
   esac
 done
 
 cd /work/RetroArch
-git checkout -q -- Makefile.emulatorjs emulatorjs/build-emulatorjs.sh audio/audio_driver.c
+git checkout -q -- Makefile.emulatorjs emulatorjs/build-emulatorjs.sh audio/audio_driver.c runloop.c
 # Controle de taxa do áudio com o tom suavizado.
-tr -d '' < /src/patches/retroarch-audio-suave.patch | git apply
+tr -d '\r' < /src/patches/retroarch-audio-suave.patch | git apply
+if [ "$CHEEVOS" = 1 ]; then
+  [ -f /cheevos/retroarch-cheevos.sh ] || { echo "cheevos: monte a pasta rcheevos em /cheevos"; exit 1; }
+  tr -d '\r' < /cheevos/retroarch-cheevos.sh > /tmp/retroarch-cheevos.sh
+  bash /tmp/retroarch-cheevos.sh /work/RetroArch /cheevos
+fi
 rm -rf ffmpeg emulatorjs/*.bc
 cp -r /work/ppsspp/libretro/emscripten/build ffmpeg
 cp /work/ppsspp/libretro/emscripten/build/*.bc emulatorjs/
@@ -35,7 +43,7 @@ EXTRA_LDFLAGS=""
 [ "$PROFILING" = 1 ] && EXTRA_LDFLAGS="$EXTRA_LDFLAGS --profiling-funcs"
 
 rm -f EmulatorJS/data/cores/ppsspp-thread-wasm.data ../EmulatorJS/data/cores/ppsspp-thread-wasm.data
-(cd emulatorjs && EJS_ASYNC=$EJS_ASYNC EXTRA_LDFLAGS="$EXTRA_LDFLAGS" MAKEFLAGS="$EXTRA_MAKE" emmake bash ./build-emulatorjs.sh --clean --threads)
+(cd emulatorjs && EJS_CHEEVOS=$([ "$CHEEVOS" = 1 ] && echo 1) EJS_ASYNC=$EJS_ASYNC EXTRA_LDFLAGS="$EXTRA_LDFLAGS" MAKEFLAGS="$EXTRA_MAKE" emmake bash ./build-emulatorjs.sh --clean --threads)
 
 DATA=/work/EmulatorJS/data/cores/ppsspp-thread-wasm.data
 [ -f "$DATA" ] || DATA=/work/RetroArch/EmulatorJS/data/cores/ppsspp-thread-wasm.data
