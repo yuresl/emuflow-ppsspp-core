@@ -1,0 +1,3215 @@
+diff --git a/Common/GPU/OpenGL/GLCommon.h b/Common/GPU/OpenGL/GLCommon.h
+index e560353e86..fb2c47a841 100644
+--- a/Common/GPU/OpenGL/GLCommon.h
++++ b/Common/GPU/OpenGL/GLCommon.h
+@@ -5,6 +5,10 @@
+ #if PPSSPP_PLATFORM(IOS)
+ #include <OpenGLES/ES3/gl.h>
+ #include <OpenGLES/ES3/glext.h>
++#elif defined(__EMSCRIPTEN__)
++#include <GLES3/gl3.h>
++#include <GLES2/gl2ext.h>
++#define GL_BGRA_EXT 0x80E1
+ #elif defined(USING_GLES2)
+ #include <GLES2/gl2.h>
+ #include <GLES2/gl2ext.h>
+diff --git a/Common/GPU/OpenGL/GLMemory.cpp b/Common/GPU/OpenGL/GLMemory.cpp
+index 71b01e8767..0a1d6f6e93 100644
+--- a/Common/GPU/OpenGL/GLMemory.cpp
++++ b/Common/GPU/OpenGL/GLMemory.cpp
+@@ -25,7 +25,7 @@ void *GLRBuffer::Map(GLBufferStrategy strategy) {
+ 			if (!hasStorage_) {
+ 				GLbitfield storageFlags = access & ~(GL_MAP_INVALIDATE_BUFFER_BIT | GL_MAP_FLUSH_EXPLICIT_BIT);
+ #ifdef USING_GLES2
+-#ifdef GL_EXT_buffer_storage
++#if defined(GL_EXT_buffer_storage) && !defined(__EMSCRIPTEN__)
+ 				glBufferStorageEXT(target_, size_, nullptr, storageFlags);
+ #endif
+ #else
+diff --git a/Common/GPU/OpenGL/GLProfiler.cpp b/Common/GPU/OpenGL/GLProfiler.cpp
+index 27a2a695d5..5eb135edce 100644
+--- a/Common/GPU/OpenGL/GLProfiler.cpp
++++ b/Common/GPU/OpenGL/GLProfiler.cpp
+@@ -121,8 +121,10 @@ void GLProfiler::BeginFrame() {
+ 			}
+ 
+ 			GLuint64 startTime = 0, endTime = 0;
++#ifndef __EMSCRIPTEN__
+ 			glGetQueryObjectui64v(queries_[scope.startQueryId], GL_QUERY_RESULT, &startTime);
+ 			glGetQueryObjectui64v(queries_[scope.endQueryId], GL_QUERY_RESULT, &endTime);
++#endif
+ 
+ 			// Times are in nanoseconds, convert to milliseconds
+ 			double milliseconds = (double)(endTime - startTime) / 1000000.0;
+@@ -154,7 +156,9 @@ void GLProfiler::Begin(const char *fmt, ...) {
+ 	scopeStack_.push_back(scopes_.size());
+ 	scopes_.push_back(scope);
+ 
++#ifndef __EMSCRIPTEN__
+ 	glQueryCounter(queries_[numQueries_], GL_TIMESTAMP);
++#endif
+ 	numQueries_++;
+ }
+ 
+@@ -174,6 +178,8 @@ void GLProfiler::End() {
+ 	GLProfilerScope &scope = scopes_[scopeId];
+ 	scope.endQueryId = numQueries_;
+ 
++#ifndef __EMSCRIPTEN__
+ 	glQueryCounter(queries_[numQueries_], GL_TIMESTAMP);
++#endif
+ 	numQueries_++;
+ }
+diff --git a/Common/GPU/OpenGL/GLQueueRunner.cpp b/Common/GPU/OpenGL/GLQueueRunner.cpp
+index 7273678eff..e5b8e26312 100644
+--- a/Common/GPU/OpenGL/GLQueueRunner.cpp
++++ b/Common/GPU/OpenGL/GLQueueRunner.cpp
+@@ -231,7 +231,7 @@ void GLQueueRunner::RunInitSteps(const FastVec<GLRInitStep> &steps, bool dryRun)
+ 			} else if (gl_extensions.VersionGEThan(3, 0, 0)) {
+ 				glBindFragDataLocation(program->program, 0, "fragColor0");
+ 			}
+-#elif !PPSSPP_PLATFORM(IOS)
++#elif !PPSSPP_PLATFORM(IOS) && !defined(__EMSCRIPTEN__)
+ 			if (gl_extensions.GLES3 && step.create_program.support_dual_source) {
+ 				// For GLES2, we use gl_SecondaryFragColorEXT as fragColor1.
+ 				_dbg_assert_msg_(gl_extensions.EXT_blend_func_extended, "EXT_blend_func_extended required for dual src");
+@@ -1542,7 +1542,7 @@ void GLQueueRunner::PerformCopy(const GLRStep &step) {
+ 	_assert_msg_(caps_.framebufferCopySupported, "Image copy extension expected");
+ 
+ #if defined(USING_GLES2)
+-#if !PPSSPP_PLATFORM(IOS)
++#if !PPSSPP_PLATFORM(IOS) && !defined(__EMSCRIPTEN__)
+ 	glCopyImageSubDataOES(
+ 		srcTex, target, srcLevel, srcRect.x, srcRect.y, srcZ,
+ 		dstTex, target, dstLevel, dstPos.x, dstPos.y, dstZ,
+diff --git a/Common/GPU/OpenGL/GLRenderManager.cpp b/Common/GPU/OpenGL/GLRenderManager.cpp
+index 100d1aeb91..e9ed51d61e 100644
+--- a/Common/GPU/OpenGL/GLRenderManager.cpp
++++ b/Common/GPU/OpenGL/GLRenderManager.cpp
+@@ -125,6 +125,7 @@ void GLRenderManager::NotifyEmuThreadExit() {
+ 	{
+ 		std::unique_lock<std::mutex> lock(pushMutex_);
+ 		renderThreadQueue_.push(task);
++		readyTasks_++;
+ 	}
+ 	pushCondVar_.notify_one();
+ }
+@@ -133,6 +134,10 @@ void GLRenderManager::NotifyEmuThreadExit() {
+ //
+ // This means that we have to block and run the render queue until we've presented one frame,
+ // at which point we can leave.
++// emuflow-lag: da imagem entregue até ela ser desenhada.
++volatile double g_emuflowPresentAt = 0.0, g_emuflowShowWait = 0.0;
++volatile int g_emuflowShown = 0;
++
+ bool GLRenderManager::ThreadFrame() {
+ 	if (hitExit_) {
+ 		return false;
+@@ -149,6 +154,8 @@ bool GLRenderManager::ThreadFrame() {
+ 			pushCondVar_.wait(lock, [this] { return !renderThreadQueue_.empty(); });
+ 			task = renderThreadQueue_.front();
+ 			renderThreadQueue_.pop();
++			if (task->runType != GLRRunType::SUBMIT)
++				readyTasks_--;
+ 		}
+ 
+ 		if (task->runType == GLRRunType::EXIT) {
+@@ -162,6 +169,8 @@ bool GLRenderManager::ThreadFrame() {
+ 		VLOG("  PULL: Frame %d RUN (%0.3f)", task->frame, time_now_d());
+ 		if (Run(*task)) {
+ 			// Swap requested, so we just bail the loop.
++			g_emuflowShowWait = g_emuflowShowWait + (time_now_d() - g_emuflowPresentAt);
++			g_emuflowShown = g_emuflowShown + 1;
+ 			delete task;
+ 			break;
+ 		}
+@@ -361,6 +370,10 @@ void GLRenderManager::CopyImageToMemorySync(GLRTexture *texture, int mipLevel, i
+ 	queueRunner_.CopyFromReadbackBuffer(nullptr, w, h, destFormat, pixelStride, pixels);
+ }
+ 
++// emuflow-clock: tempo em que a emulação ficou parada à espera da thread de desenho.
++volatile double g_emuflowFenceWait = 0.0, g_emuflowSyncWait = 0.0;
++volatile int g_emuflowSyncs = 0;
++
+ void GLRenderManager::BeginFrame(bool enableProfiling) {
+ 	_dbg_assert_(!exitNotified_);
+ 	_dbg_assert_(!hitExit_);
+@@ -383,9 +396,11 @@ void GLRenderManager::BeginFrame(bool enableProfiling) {
+ 	{
+ 		std::unique_lock<std::mutex> lock(frameData.fenceMutex);
+ 		VLOG("PUSH: BeginFrame (curFrame = %d, readyForFence = %d, time=%0.3f)", curFrame, (int)frameData.readyForFence, time_now_d());
++		const double emuflowStart = time_now_d();
+ 		while (!frameData.readyForFence) {
+ 			frameData.fenceCondVar.wait(lock);
+ 		}
++		g_emuflowFenceWait = g_emuflowFenceWait + (time_now_d() - emuflowStart);
+ 		frameData.readyForFence = false;
+ 	}
+ 
+@@ -439,9 +454,11 @@ void GLRenderManager::Finish() {
+ void GLRenderManager::Present() {
+ 	GLRRenderThreadTask *presentTask = new GLRRenderThreadTask(GLRRunType::PRESENT);
+ 	presentTask->frame = curFrame_;
++	g_emuflowPresentAt = time_now_d();
+ 	{
+ 		std::unique_lock<std::mutex> lock(pushMutex_);
+ 		renderThreadQueue_.push(presentTask);
++		readyTasks_++;
+ 		pushCondVar_.notify_one();
+ 	}
+ 
+@@ -560,6 +577,7 @@ void GLRenderManager::FlushSync() {
+ 
+ 		std::unique_lock<std::mutex> lock(pushMutex_);
+ 		renderThreadQueue_.push(task);
++		readyTasks_++;
+ 		{
+ 			std::lock_guard<std::mutex> initLock(initStepsMutex_);
+ 			renderThreadQueue_.back()->initSteps = std::move(initSteps_);
+@@ -571,6 +589,7 @@ void GLRenderManager::FlushSync() {
+ 	}
+ 
+ 	{
++		const double emuflowStart = time_now_d();
+ 		std::unique_lock<std::mutex> lock(syncMutex_);
+ 		// Wait for the flush to be hit, since we're syncing.
+ 		while (!syncDone_) {
+@@ -578,5 +597,7 @@ void GLRenderManager::FlushSync() {
+ 			syncCondVar_.wait(lock);
+ 		}
+ 		syncDone_ = false;
++		g_emuflowSyncWait = g_emuflowSyncWait + (time_now_d() - emuflowStart);
++		g_emuflowSyncs = g_emuflowSyncs + 1;
+ 	}
+ }
+diff --git a/Common/GPU/OpenGL/GLRenderManager.h b/Common/GPU/OpenGL/GLRenderManager.h
+index 2e11c70b51..eecbebf783 100644
+--- a/Common/GPU/OpenGL/GLRenderManager.h
++++ b/Common/GPU/OpenGL/GLRenderManager.h
+@@ -260,6 +260,9 @@ class GLRenderManager {
+ 	void ThreadEnd();
+ 	bool ThreadFrame();  // False means it's time to exit.
+ 	// True if ThreadFrame() has queued work and will not block on an empty queue.
++	// emuflow-nowait: tarefas que a thread de desenho precisa atender já (fim de quadro, sincronia, saída).
++	bool ThreadFrameReady() const { return readyTasks_.load() > 0; }
++
+ 	bool HasQueuedThreadWork() {
+ 		std::lock_guard<std::mutex> lock(pushMutex_);
+ 		return !renderThreadQueue_.empty();
+@@ -927,6 +930,7 @@ class GLRenderManager {
+ 	}
+ 
+ 	GLFrameData frameData_[MAX_INFLIGHT_FRAMES];
++	std::atomic<int> readyTasks_{0};
+ 
+ 	// Submission time state
+ 	bool insideFrame_ = false;
+diff --git a/Common/GPU/OpenGL/gl3stub.c b/Common/GPU/OpenGL/gl3stub.c
+index 63139ccfc9..0a0a438135 100644
+--- a/Common/GPU/OpenGL/gl3stub.c
++++ b/Common/GPU/OpenGL/gl3stub.c
+@@ -19,7 +19,7 @@
+ #include "Common/GPU/OpenGL/GLCommon.h"
+ 
+ #if defined(USING_GLES2)
+-#if !PPSSPP_PLATFORM(IOS) && !PPSSPP_PLATFORM(SWITCH)
++#if !PPSSPP_PLATFORM(IOS) && !PPSSPP_PLATFORM(SWITCH) && !defined(__EMSCRIPTEN__)
+ #include "EGL/egl.h"
+ 
+ GLboolean gl3stubInit() {
+diff --git a/Common/GPU/OpenGL/gl3stub.h b/Common/GPU/OpenGL/gl3stub.h
+index 70f0217f77..26587a53e6 100644
+--- a/Common/GPU/OpenGL/gl3stub.h
++++ b/Common/GPU/OpenGL/gl3stub.h
+@@ -47,8 +47,8 @@ extern "C" {
+  * otherwise. */
+ GLboolean gl3stubInit();
+ 
+-#if !PPSSPP_PLATFORM(IOS)
+-    
++#if !PPSSPP_PLATFORM(IOS) && !defined(__EMSCRIPTEN__)
++
+ /*-------------------------------------------------------------------------
+  * Data type definitions
+  *-----------------------------------------------------------------------*/
+diff --git a/Common/MemArenaPosix.cpp b/Common/MemArenaPosix.cpp
+index 8db293a86b..9a8f825180 100644
+--- a/Common/MemArenaPosix.cpp
++++ b/Common/MemArenaPosix.cpp
+@@ -148,6 +148,8 @@ void MemArena::ReleaseView(s64 offset, void* view, size_t size) {
+ 	} else {
+ 		munmap(view, size);
+ 	}
++#else
++	free(view);
+ #endif
+ }
+ 
+diff --git a/Common/TimeUtil.cpp b/Common/TimeUtil.cpp
+index f47de58279..9c9ade1495 100644
+--- a/Common/TimeUtil.cpp
++++ b/Common/TimeUtil.cpp
+@@ -15,6 +15,7 @@
+ 
+ #ifdef __EMSCRIPTEN__
+ #include <emscripten/emscripten.h>
++#include <emscripten/threading.h>
+ #endif // __EMSCRIPTEN__
+ 
+ #ifdef _WIN32
+@@ -301,7 +302,7 @@ void sleep_ms(int ms, const char *reason) {
+ #elif PPSSPP_PLATFORM(SWITCH)
+ 	svcSleepThread(ms * 1000000);
+ #elif defined(__EMSCRIPTEN__)
+-	emscripten_sleep(ms);
++	emscripten_thread_sleep(ms);
+ #else
+ 	usleep(ms * 1000);
+ #endif
+@@ -321,7 +322,7 @@ void sleep_us(int us, const char *reason) {
+ #elif defined(HAVE_LIBNX)
+ 	svcSleepThread(us * 1000);
+ #elif defined(__EMSCRIPTEN__)
+-	emscripten_sleep(us / 1000);
++	emscripten_thread_sleep(us / 1000);
+ #else
+ 	usleep(us);
+ #endif
+@@ -381,7 +382,10 @@ void sleep_precise(double seconds, const char *reason) {
+ #elif defined(HAVE_LIBNX)
+ 	svcSleepThread((int64_t)(seconds * 1000000000.0));
+ #elif defined(__EMSCRIPTEN__)
+-	emscripten_sleep(seconds * 1000.0);
++	if (emscripten_is_main_browser_thread())
++		emscripten_sleep((unsigned int)(seconds * 1000.0));
++	else
++		emscripten_thread_sleep(seconds * 1000.0);
+ #else
+ 	usleep(seconds * 1000000.0);
+ #endif
+diff --git a/Core/Config.h b/Core/Config.h
+index 683bbd32ea..e1a145ec21 100644
+--- a/Core/Config.h
++++ b/Core/Config.h
+@@ -268,6 +268,7 @@ struct Config : public ConfigBlock {
+ 	bool bSASMixingThread;
+ 	int iIOTimingMethod;
+ 	int iLockedCPUSpeed;
++	bool bAutoCPUClock = false;  // emuflow-clock
+ 	bool bAutoSaveSymbolMap;
+ 	bool bCompressSymbols;
+ 	bool bCacheFullIsoInRam;
+diff --git a/Core/FileLoaders/RemoteFileLoader.cpp b/Core/FileLoaders/RemoteFileLoader.cpp
+new file mode 100644
+index 0000000000..9b2ad28f81
+--- /dev/null
++++ b/Core/FileLoaders/RemoteFileLoader.cpp
+@@ -0,0 +1,73 @@
++// EmuFlow: veja RemoteFileLoader.h. O pedido é uma palavra de estado e quatro de parâmetros na memória compartilhada; o
++// worker responde na mesma memória. Esperar aqui não trava o worker, que continua baixando em segundo plano.
++
++#ifdef __EMSCRIPTEN__
++
++#include <cstring>
++#include <string>
++#include <emscripten/emscripten.h>
++#include <emscripten/threading.h>
++#include <emscripten/atomic.h>
++
++#include "Common/Log.h"
++#include "Core/FileLoaders/RemoteFileLoader.h"
++
++namespace {
++
++enum : int32_t { IDLE = 0, REQUEST = 1, DONE = 2 };
++
++// A disposição é lida por rom-stream.js.
++alignas(16) volatile int32_t g_control[8];  // estado, início (baixo, alto), bytes, destino, bytes lidos
++
++std::string g_name;
++s64 g_size = 0;
++
++}  // namespace
++
++EM_JS(void, rom_stream_start, (const char *url, double size, const char *cacheKey, int32_t *control), {
++	var worker = new Worker(Module.emuflowRomScript);
++	worker.postMessage({ memory: wasmMemory, url: UTF8ToString(url), size: size, cacheKey: UTF8ToString(cacheKey), control: control });
++	Module.emuflowRomWorker = worker;
++});
++
++extern "C" EMSCRIPTEN_KEEPALIVE void emuflow_rom_stream(const char *name, const char *url, double size, const char *cacheKey) {
++	g_name = name;
++	g_size = (s64)size;
++	// Sem nome: o worker não subiu, e o disco volta a ser lido do arquivo baixado.
++	if (!g_name.empty())
++		rom_stream_start(url, size, cacheKey, (int32_t *)g_control);
++}
++
++FileLoader *ConstructRemoteFileLoader(const Path &path) {
++	if (g_name.empty() || path.GetFilename() != g_name)
++		return nullptr;
++	return new RemoteFileLoader(path, g_size);
++}
++
++volatile double g_emuflowDisk = 0.0;
++size_t RemoteFileLoader::ReadAt(s64 absolutePos, size_t bytes, size_t count, void *data, Flags flags) {
++	if (absolutePos >= size_ || bytes == 0 || count == 0)
++		return 0;
++	s64 total = (s64)bytes * (s64)count;
++	if (absolutePos + total > size_)
++		total = size_ - absolutePos;
++
++	const double t0 = emscripten_get_now();
++	std::lock_guard<std::mutex> guard(mutex_);
++	int32_t *control = (int32_t *)g_control;
++	control[1] = (int32_t)(absolutePos & 0xFFFFFFFF);
++	control[2] = (int32_t)(absolutePos >> 32);
++	control[3] = (int32_t)total;
++	control[4] = (int32_t)(intptr_t)data;
++	control[5] = 0;
++	emscripten_atomic_store_u32(&control[0], REQUEST);
++	emscripten_futex_wake(&control[0], 1);
++	while (emscripten_atomic_load_u32(&control[0]) != DONE)
++		emscripten_futex_wait(&control[0], REQUEST, 1000.0);
++	const int32_t read = control[5];
++	g_emuflowDisk = g_emuflowDisk + (emscripten_get_now() - t0) / 1000.0;
++	emscripten_atomic_store_u32(&control[0], IDLE);
++	return read < 0 ? 0 : (size_t)read / bytes;
++}
++
++#endif
+diff --git a/Core/FileLoaders/RemoteFileLoader.h b/Core/FileLoaders/RemoteFileLoader.h
+new file mode 100644
+index 0000000000..3b41ec93d2
+--- /dev/null
++++ b/Core/FileLoaders/RemoteFileLoader.h
+@@ -0,0 +1,31 @@
++// EmuFlow: o disco do PSP lido sob demanda pelo worker rom-stream.js, sem a ISO inteira na memória do navegador.
++#pragma once
++
++#ifdef __EMSCRIPTEN__
++
++#include <mutex>
++
++#include "Common/File/Path.h"
++#include "Core/Loaders.h"
++
++class RemoteFileLoader : public FileLoader {
++public:
++	RemoteFileLoader(const Path &path, s64 size) : path_(path), size_(size) {}
++
++	bool Exists() override { return true; }
++	bool IsDirectory() override { return false; }
++	s64 FileSize() override { return size_; }
++	Path GetPath() const override { return path_; }
++	size_t ReadAt(s64 absolutePos, size_t bytes, size_t count, void *data, Flags flags = Flags::NONE) override;
++	using FileLoader::ReadAt;
++
++private:
++	Path path_;
++	s64 size_;
++	std::mutex mutex_;
++};
++
++// O loader do disco, se o site pediu leitura sob demanda para este caminho.
++FileLoader *ConstructRemoteFileLoader(const Path &path);
++
++#endif
+diff --git a/Core/FileSystems/BlockDevices.cpp b/Core/FileSystems/BlockDevices.cpp
+index dd3e724022..1fe6a50088 100644
+--- a/Core/FileSystems/BlockDevices.cpp
++++ b/Core/FileSystems/BlockDevices.cpp
+@@ -33,7 +33,10 @@
+ #include "Core/FileSystems/BlockDevices.h"
+ #include "Core/FileSystems/ISOFileSystem.h"
+ #include "Core/Util/PathUtil.h"
++
++#ifndef __EMSCRIPTEN__
+ #include "libchdr/chd.h"
++#endif
+ 
+ #include "zlib.h"
+ #include "ext/libkirk/amctrl.h"
+@@ -1161,6 +1164,10 @@ bool NPDRMDemoBlockDevice::ReadBlock(int blockNumber, u8 *outPtr, bool uncached)
+ 	return true;
+ }
+ 
++#ifndef __EMSCRIPTEN__
++
++// static const UINT8 nullsha1[CHD_SHA1_BYTES] = { 0 };
++
+ struct CHDImpl {
+ 	chd_file *chd = nullptr;
+ 	const chd_header *header = nullptr;
+@@ -1350,3 +1357,5 @@ bool CHDFileBlockDevice::ReadBlocks(u32 minBlock, int count, u8 *outPtr) {
+ 	}
+ 	return true;
+ }
++
++#endif //ifndef __EMSCRIPTEN__
+diff --git a/Core/HLE/proAdhoc.cpp b/Core/HLE/proAdhoc.cpp
+index 711fdf0126..2127238fbd 100644
+--- a/Core/HLE/proAdhoc.cpp
++++ b/Core/HLE/proAdhoc.cpp
+@@ -1442,6 +1442,17 @@ static void ResolveAdhocServer() {
+ 	auto n = GetI18NCategory(I18NCat::NETWORKING);
+ 
+ 	// Resolve and cache AdhocServer DNS
++#ifdef __EMSCRIPTEN__
++	// emuflow-adhoc: o endereço é fixo e atendido no próprio navegador; não há DNS.
++	{
++		const std::lock_guard<std::mutex> adhoc_server_ip_guard(g_adhocServerIPMutex);
++		g_adhocServerIP.in.sin_family = AF_INET;
++		g_adhocServerIP.in.sin_addr.s_addr = inet_addr(g_Config.sProAdhocServer.c_str());
++		g_adhocServerIP.in.sin_port = htons(SERVER_PORT);
++	}
++	clearLocalIpCache();
++	return;
++#endif
+ 	addrinfo* resolved = nullptr;
+ 	std::string err;
+ 	if (g_Config.bEnableWlan && !net::DNSResolve(g_Config.sProAdhocServer, "", &resolved, err)) {
+@@ -1971,6 +1982,11 @@ void clearLocalIpCache() {
+ }
+ 
+ int getRelativeLocalIpFromRoutingTable(const in_addr &target_ip, in_addr &local_ip_out) {
++#ifdef __EMSCRIPTEN__
++	// emuflow-adhoc: no navegador não há tabela de rotas, e o relay não usa este endereço.
++	local_ip_out.s_addr = inet_addr("10.127.0.2");
++	return 0;
++#endif
+ 	const std::lock_guard<std::mutex> local_ip_cache_guard(localIpCacheMutex);
+ 
+ 	auto cached_ip = localIpCache.find(target_ip.s_addr);
+diff --git a/Core/HLE/sceCtrl.cpp b/Core/HLE/sceCtrl.cpp
+index 9b634f5e35..035e29f9ce 100644
+--- a/Core/HLE/sceCtrl.cpp
++++ b/Core/HLE/sceCtrl.cpp
+@@ -21,6 +21,7 @@
+ #include <mutex>
+ #include <vector>
+ 
++#include "Common/TimeUtil.h"
+ #include "Common/Serialize/Serializer.h"
+ #include "Common/Serialize/SerializeFuncs.h"
+ #include "Common/Math/math_util.h"
+@@ -121,9 +122,21 @@ static u32 ctrlUnsampledPresses = 0;
+ // These buttons are not affected by rapid fire (neither is analog.)
+ const u32 CTRL_EMU_RAPIDFIRE_MASK = CTRL_UP | CTRL_DOWN | CTRL_LEFT | CTRL_RIGHT;
+ 
++#ifdef __EMSCRIPTEN__
++// emuflow-lag: quantas leituras trouxeram um botão novo, e a hora da última.
++volatile int g_emuflowPressSamples = 0;
++volatile double g_emuflowPressSampledAt = 0.0;
++#endif
++
+ static void __CtrlUpdateLatch()
+ {
+ 	std::lock_guard<std::mutex> guard(ctrlMutex);
++#ifdef __EMSCRIPTEN__
++	if (ctrlUnsampledPresses) {
++		g_emuflowPressSampledAt = time_now_d();
++		g_emuflowPressSamples = g_emuflowPressSamples + 1;
++	}
++#endif
+ 	u64 t = CoreTiming::GetGlobalTimeUs();
+ 
+ 	u32 buttons = ctrlCurrent.buttons | ctrlUnsampledPresses;
+diff --git a/Core/HLE/sceDisplay.cpp b/Core/HLE/sceDisplay.cpp
+index 03b224b896..e70d652e20 100644
+--- a/Core/HLE/sceDisplay.cpp
++++ b/Core/HLE/sceDisplay.cpp
+@@ -165,6 +165,95 @@ static int framerate;
+ 
+ // 1.001f to compensate for the classic 59.94 NTSC framerate that the PSP seems to have.
+ static double timePerVblank;
++#ifdef __EMSCRIPTEN__
++#include <emscripten/em_macros.h>
++// EmuFlow: 0 = vblanks emulados, 1 = flips do jogo. Dao a velocidade real e o FPS do jogo, que o contador
++// de quadros do RetroArch nao mostra (com a thread de emulacao, ele conta quadros repetidos).
++static int emuflowVblanks;
++static double emuflowWaitTotal, emuflowIdle;
++extern volatile double g_emuflowDisk, g_emuflowAudio;
++extern volatile double g_emuflowFenceWait, g_emuflowSyncWait;
++extern volatile int g_emuflowSyncs;
++static double emuflowWaited;  // segundos à toa, esperando a hora do quadro
++
++// emuflow-clock: a cada meio segundo compara o trabalho feito com o tempo que havia e ajusta o clock emulado.
++static void EmuflowAutoClock() {
++	static double start = 0.0;
++	static int calm = 0;
++	constexpr int WINDOW = 30;
++	if (emuflowVblanks % WINDOW)
++		return;
++	const double now = time_now_d();
++	// Esperar a hora do quadro ou a thread de desenho não é trabalho: baixar o clock não muda isso.
++	static double lastBlocked = 0.0;
++	const double blocked = g_emuflowFenceWait + g_emuflowSyncWait;
++	const double elapsed = now - start, target = WINDOW * timePerVblank;
++	const double work = elapsed - emuflowWaited - (blocked - lastBlocked);
++	lastBlocked = blocked;
++	start = now;
++	emuflowWaited = 0.0;
++	const float scale = PowerAutoClockScale();
++	if (!g_Config.bAutoCPUClock) {
++		if (scale < 1.0f)
++			PowerSetAutoClockScale(1.0f);
++		return;
++	}
++	// Pausa, carregamento ou avanço rápido: a janela não diz nada.
++	if (elapsed > target * 5.0 || elapsed < target * 0.8)
++		return;
++	if (elapsed > target * 1.02 && work > target * 0.92) {
++		calm = 0;
++		const float next = scale * (float)std::max(0.75, std::min(0.97, target * 0.95 / work));
++		if (scale > 0.3f)
++			PowerSetAutoClockScale(std::max(0.3f, next));
++	} else if (scale < 1.0f && work < target * 0.88) {
++		// Sobe devagar, e só com folga em duas janelas seguidas, para não ficar oscilando.
++		if (++calm >= 2)
++			PowerSetAutoClockScale(std::min(1.0f, scale * (float)std::min(1.08, target * 0.94 / work)));
++	} else {
++		calm = 0;
++	}
++}
++// emuflow-lag: a espera pela hora do quadro vem depois de entregar a imagem pronta. Quem chama é o EmuFrame do libretro:
++// lá ninguém chamava o PostSubmit, e esperar antes de entregar atrasava a resposta dos botões.
++void EmuflowDeferredWait() {
++	const double start = time_now_d();
++	g_frameTiming.PostSubmit();
++	const double waited = time_now_d() - start;
++	emuflowWaited += waited;
++	emuflowWaitTotal += waited;
++}
++
++extern volatile int g_emuflowPressSamples, g_emuflowShown;
++extern volatile double g_emuflowPressSampledAt, g_emuflowShowWait;
++extern "C" EMSCRIPTEN_KEEPALIVE int emuflow_ppsspp_stat(int which) {
++	if (which == 10)
++		return g_emuflowPressSamples;
++	if (which == 11)  // microssegundos desde a última leitura com botão novo
++		return (int)((time_now_d() - g_emuflowPressSampledAt) * 1000000.0);
++	if (which == 12)
++		return (int)(g_emuflowShowWait * 1000.0);
++	if (which == 13)
++		return g_emuflowShown;
++	if (which == 6)
++		return (int)(emuflowWaitTotal * 1000.0);
++	if (which == 7)
++		return (int)(g_emuflowDisk * 1000.0);
++	if (which == 8)
++		return (int)(g_emuflowAudio * 1000.0);
++	if (which == 9)
++		return (int)(emuflowIdle * 1000.0);
++	if (which == 3)
++		return g_emuflowSyncs;
++	if (which == 4)
++		return (int)(g_emuflowSyncWait * 1000.0);
++	if (which == 5)
++		return (int)(g_emuflowFenceWait * 1000.0);
++	if (which == 2)
++		return (int)(PowerAutoClockScale() * 100.0f);
++	return which == 0 ? emuflowVblanks : gpuStats.totals.numFlips;
++}
++#endif
+ 
+ // Don't include this in the state, time increases regardless of state.
+ static double curFrameTime;
+@@ -629,7 +718,14 @@ static void DoFrameTiming(bool throttle, bool *skipFrame, float scaledTimestep,
+ 		// but don't let it get too far behind as things can get very jumpy.
+ 		const double maxFallBehindFrames = 5.5;
+ 
+-		nextFrameTime = std::max(lastFrameTime + scaledTimestep, time_now_d() - maxFallBehindFrames * scaledTimestep);
++#ifdef __EMSCRIPTEN__
++		// EmuFlow: com pulo de quadros o custo de um quadro para o outro varia muito, e com o limite em quadros curtos o
++		// emulador perdoava o atraso de um e depois esperava no seguinte, abaixo da velocidade normal.
++		const double maxFallBehind = std::max(maxFallBehindFrames * scaledTimestep, 0.25);
++#else
++		const double maxFallBehind = maxFallBehindFrames * scaledTimestep;
++#endif
++		nextFrameTime = std::max(lastFrameTime + scaledTimestep, time_now_d() - maxFallBehind);
+ 	}
+ 	curFrameTime = time_now_d();
+ 
+@@ -641,7 +737,13 @@ static void DoFrameTiming(bool throttle, bool *skipFrame, float scaledTimestep,
+ 	if (autoFrameSkip) {
+ 		// autoframeskip
+ 		// Argh, we are falling behind! Let's skip a frame and see if we catch up.
+-		if (curFrameTime > nextFrameTime && doFrameSkip) {
++#ifdef __EMSCRIPTEN__
++		// EmuFlow: um atraso pequeno se recupera sozinho; pular por ele tiraria quadros de jogos que rodam na velocidade certa.
++		const double skipWhenBehind = 0.1;
++#else
++		const double skipWhenBehind = 0.0;
++#endif
++		if (curFrameTime > nextFrameTime + skipWhenBehind && doFrameSkip) {
+ 			*skipFrame = true;
+ 		}
+ 	} else {
+@@ -669,8 +771,15 @@ static void DoFrameTiming(bool throttle, bool *skipFrame, float scaledTimestep,
+ 			if (endOfFrame) {
+ 				g_frameTiming.DeferWaitUntil(nextFrameTime, &curFrameTime);
+ 			} else {
++#ifdef __EMSCRIPTEN__
++				const double waitStart = curFrameTime;
++#endif
+ 				WaitUntil(curFrameTime, nextFrameTime, "display-wait");
+ 				curFrameTime = time_now_d();  // I guess we could also just set it to nextFrameTime...
++#ifdef __EMSCRIPTEN__
++				emuflowWaited += curFrameTime - waitStart;
++				emuflowWaitTotal += curFrameTime - waitStart;
++#endif
+ 			}
+ 		}
+ 	}
+@@ -716,6 +825,10 @@ static void DoFrameIdleTiming() {
+ #endif
+ 		}
+ 		lagSyncWindowIdle += time_now_d() - before;
++#ifdef __EMSCRIPTEN__
++		emuflowWaited += time_now_d() - before;
++		emuflowIdle += time_now_d() - before;
++#endif
+ 
+ 		if ((DebugOverlay)g_Config.iDebugOverlay == DebugOverlay::FRAME_GRAPH || g_coreCollectDebugStats) {
+ 			DisplayNotifySleep(time_now_d() - before);
+@@ -828,6 +941,10 @@ void hleEnterVblank(u64 userdata, int cyclesLate) {
+ 	g_controlMapper.UpdateAutoMovements(CoreTiming::GetGlobalTimeUs() / 1000000.0);
+ 
+ 	numVBlanksSinceFlip++;
++#ifdef __EMSCRIPTEN__
++	emuflowVblanks++;
++	EmuflowAutoClock();
++#endif
+ 
+ 	// TODO: Should this be done here or in hleLeaveVblank?
+ 	if (framebufIsLatched) {
+diff --git a/Core/HLE/scePower.cpp b/Core/HLE/scePower.cpp
+index 160db7b101..3196854227 100644
+--- a/Core/HLE/scePower.cpp
++++ b/Core/HLE/scePower.cpp
+@@ -75,6 +75,30 @@ static int busFreq = 111000000;
+ // The lock PowerApplyClocks() last applied, to notice when the setting changes.
+ static int appliedLockMhz = 0;
+ 
++// emuflow-clock: quando o aparelho não dá conta, o PSP emulado recebe menos ciclos por segundo. O jogo desenha
++// menos quadros, mas o tempo e o som continuam na velocidade certa. O jogo segue lendo o clock que pediu.
++static float autoClockScale = 1.0f;
++
++int GetLockedCPUSpeedMhz();
++
++static int ScaledCpuHz() {
++	return autoClockScale >= 1.0f ? RealcpuFreq : (int)(RealcpuFreq * autoClockScale);
++}
++
++static int ReportedCpuHz() {
++	return GetLockedCPUSpeedMhz() > 0 ? CoreTiming::GetClockFrequencyHz() : RealcpuFreq;
++}
++
++float PowerAutoClockScale() {
++	return autoClockScale;
++}
++
++void PowerSetAutoClockScale(float scale) {
++	autoClockScale = scale;
++	if (GetLockedCPUSpeedMhz() <= 0)
++		CoreTiming::SetClockFrequencyHz(ScaledCpuHz());
++}
++
+ int PowerScaleFromDefaultClock(int us) {
+ 	return (int)((s64)us * 222000000 / (pllFreq > 0 ? pllFreq : 222000000));
+ }
+@@ -140,7 +164,7 @@ static void PowerApplyClocks() {
+ 	} else {
+ 		pllFreq = RealpllFreq;
+ 		busFreq = RealbusFreq;
+-		CoreTiming::SetClockFrequencyHz(RealcpuFreq);
++		CoreTiming::SetClockFrequencyHz(ScaledCpuHz());
+ 	}
+ }
+ 
+@@ -156,6 +180,7 @@ void __PowerInit() {
+ 	RealpllFreq = PowerPllMhzToHz(222);
+ 	RealbusFreq = PowerBusMhzToHz(111);
+ 	RealcpuFreq = PowerCpuMhzToHz(222, RealpllFreq);
++	autoClockScale = 1.0f;
+ 	PowerApplyClocks();
+ }
+ 
+@@ -534,7 +559,7 @@ static u32 scePowerSetClockFrequency(u32 pllfreq, u32 cpufreq, u32 busfreq) {
+ 	}
+ 	RealcpuFreq = PowerCpuMhzToHz(cpufreq, RealpllFreq);
+ 	if (GetLockedCPUSpeedMhz() <= 0) {
+-		if (CoreTiming::SetClockFrequencyHz(RealcpuFreq)) {
++		if (CoreTiming::SetClockFrequencyHz(ScaledCpuHz())) {
+ 			return hleLogInfo(Log::HLE, 0);
+ 		} else {
+ 			return hleLogDebug(Log::HLE, 0);
+@@ -558,7 +583,7 @@ static u32 scePowerSetCpuClockFrequency(u32 cpufreq) {
+ 	if (GetLockedCPUSpeedMhz() > 0) {
+ 		return hleLogDebug(Log::sceMisc, 0, "locked by user config at %i", GetLockedCPUSpeedMhz());
+ 	}
+-	CoreTiming::SetClockFrequencyHz(RealcpuFreq);
++	CoreTiming::SetClockFrequencyHz(ScaledCpuHz());
+ 	return hleLogDebug(Log::sceMisc, 0);
+ }
+ 
+@@ -587,7 +612,7 @@ static u32 scePowerSetBusClockFrequency(u32 busfreq) {
+ }
+ 
+ static u32 scePowerGetCpuClockFrequencyInt() {
+-	int cpuFreq = CoreTiming::GetClockFrequencyHz() / 1000000;
++	int cpuFreq = ReportedCpuHz() / 1000000;
+ 	return hleLogDebug(Log::sceMisc, cpuFreq);
+ }
+ 
+@@ -604,7 +629,7 @@ static float scePowerGetCpuClockFrequencyFloat() {
+ 	// precision, as pll * n / 511, rather than from whole Hz - which is off in the last digit
+ 	// (power/freq).
+ 	const double step = (double)pllFreq / 511.0;
+-	const float steps = (float)std::round(CoreTiming::GetClockFrequencyHz() / step);
++	const float steps = (float)std::round(ReportedCpuHz() / step);
+ 	const float pllMhz = (float)(pllFreq / 1000000.0);
+ 	float cpuFreq = (pllMhz * steps) / 511.0f;
+ 	DEBUG_LOG(Log::sceMisc, "%f=scePowerGetCpuClockFrequencyFloat()", (float)cpuFreq);
+diff --git a/Core/HLE/scePower.h b/Core/HLE/scePower.h
+index 2127aefd9c..4099e7ad8e 100644
+--- a/Core/HLE/scePower.h
++++ b/Core/HLE/scePower.h
+@@ -35,6 +35,9 @@ int KernelVolatileMemUnlock(int type);
+ 
+ // Returns 0 for default.
+ int GetLockedCPUSpeedMhz();
++// emuflow-clock: fração do clock do jogo que vale agora (1 = inteiro).
++float PowerAutoClockScale();
++void PowerSetAutoClockScale(float scale);
+ 
+ // Scales a duration measured at the default 222MHz to the current clock. The whole system runs
+ // from the one PLL - CPU, bus, the Media Engine and the GE - so hardware work speeds up with it.
+diff --git a/Core/HLE/sceRtc.cpp b/Core/HLE/sceRtc.cpp
+index 8b0487d44a..2c36c3cd1f 100644
+--- a/Core/HLE/sceRtc.cpp
++++ b/Core/HLE/sceRtc.cpp
+@@ -277,6 +277,25 @@ static u32 sceRtcGetTickResolution()
+ 	return hleLogDebug(Log::sceRtc, 1000000);
+ }
+ 
++// EmuFlow: um jogo em espera ativa no relógio passa mais tempo emulado por chamada, e o emulador dá menos voltas até o
++// mesmo instante. Só vale depois de muitas chamadas seguidas, muito próximas: quem lê o relógio de vez em quando não muda.
++int g_rtcSpinExtraCycles = 2700;
++
++static int RtcSpinCycles() {
++	const int NORMAL_CYCLES = 300;
++	const int NEAR_CYCLES = 2000;
++	const int STREAK = 32;
++	static u64 lastTicks = 0;
++	static int lastCycles = 0;
++	static int streak = 0;
++
++	const u64 ticks = CoreTiming::GetTicks(currentMIPS);
++	streak = ticks - lastTicks - lastCycles < (u64)NEAR_CYCLES ? streak + 1 : 0;
++	lastTicks = ticks;
++	lastCycles = streak > STREAK ? NORMAL_CYCLES + g_rtcSpinExtraCycles : NORMAL_CYCLES;
++	return lastCycles;
++}
++
+ static u32 sceRtcGetCurrentTick(u32 tickPtr)
+ {
+ 	VERBOSE_LOG(Log::sceRtc, "sceRtcGetCurrentTick(%08x)", tickPtr);
+@@ -285,7 +304,7 @@ static u32 sceRtcGetCurrentTick(u32 tickPtr)
+ 	if (Memory::IsValid4AlignedRange(tickPtr, 8)) {
+ 		Memory::WriteUnchecked_U64(curTick, tickPtr);
+ 	}
+-	hleEatCycles(300);
++	hleEatCycles(RtcSpinCycles());
+ 	hleReSchedule("rtc current tick");
+ 	return hleNoLog(0);
+ }
+diff --git a/Core/Loaders.cpp b/Core/Loaders.cpp
+index dbe2c5ad41..9c8f534242 100644
+--- a/Core/Loaders.cpp
++++ b/Core/Loaders.cpp
+@@ -36,6 +36,7 @@
+ #include "Core/PSPLoaders.h"
+ #include "Core/MemMap.h"
+ #include "Core/Loaders.h"
++#include "Core/FileLoaders/RemoteFileLoader.h"
+ #include "Core/Core.h"
+ #include "Core/System.h"
+ #include "Core/ELF/PBPReader.h"
+@@ -54,6 +55,10 @@ struct PVD {
+ };
+ 
+ FileLoader *ConstructFileLoader(const Path &filename) {
++#ifdef __EMSCRIPTEN__
++	if (FileLoader *remote = ConstructRemoteFileLoader(filename))
++		return remote;
++#endif
+ 	if (filename.Type() == PathType::HTTP) {
+ 		FileLoader *baseLoader = new RetryingFileLoader(new HTTPFileLoader(filename));
+ 		// For headless, avoid disk caching since it's usually used for tests that might mutate.
+diff --git a/Core/MIPS/IR/IRInterpreter.cpp b/Core/MIPS/IR/IRInterpreter.cpp
+index 01eb4df9b4..79b9ea688b 100644
+--- a/Core/MIPS/IR/IRInterpreter.cpp
++++ b/Core/MIPS/IR/IRInterpreter.cpp
+@@ -141,7 +141,8 @@ void IRRunKernelStore(MIPSState *mips, u32 addr, u32 value, u32 op) {
+ // Clang keeps one jump per op only while the shared tail stays small, and a direct goto to a handler
+ // label also makes it give up, leaving a single indirect jump (10-15% slower). Count the `br`s in
+ // the disassembly after changing the dispatch.
+-#if defined(__GNUC__) || defined(__clang__)
++// EmuFlow: no wasm nao ha salto indireto; o despacho por tabela vira uma funcao enorme, mais lenta.
++#if (defined(__GNUC__) || defined(__clang__)) && !defined(__EMSCRIPTEN__)
+ #define IR_THREADED_DISPATCH 1
+ #define IR_CASE(op) case IROp::op: L_##op:
+ #else
+@@ -173,6 +174,10 @@ void IRRunKernelStore(MIPSState *mips, u32 addr, u32 value, u32 op) {
+ 		return exitPC; \
+ 	mips->pc = exitPC; \
+ 	inst = chainArena + offset; \
++	if (inst->op == IROp::Downcount) { \
++		mips->downcount -= (int)inst->constant; \
++		inst++; \
++	} \
+ 	IR_CHECK_ZERO_REG(); \
+ 	IR_DISPATCH; \
+ } while (false)
+diff --git a/Core/MIPS/IR/IRJit.cpp b/Core/MIPS/IR/IRJit.cpp
+index cb9a4c53fa..c1d7d93827 100644
+--- a/Core/MIPS/IR/IRJit.cpp
++++ b/Core/MIPS/IR/IRJit.cpp
+@@ -137,6 +137,9 @@ void IRJit::ClearCache() {
+ 
+ void IRInterpreterJit::ClearCache() {
+ 	IRJit::ClearCache();
++#ifdef __EMSCRIPTEN__
++	wasmJit_.Reset();
++#endif
+ 	arena_.clear();
+ 	arena_.shrink_to_fit();
+ }
+@@ -603,12 +606,30 @@ inline void IRInterpreterJit::RunBlocksUntilDowncount() {
+ 		Core_ExecException(mips->pc, mips->pc, ExecExceptionType::JUMP);
+ 		return;
+ 	}
++#ifdef __EMSCRIPTEN__
++	// The Media Engine has its own memory, and the compiled code is tied to the main CPU's.
++	const bool useWasm = !profile && IRWasmJit::mode != 0 && !mips->IsMediaEngine();
++	if (useWasm)
++		wasmJit_.BeginSlice(blocks_, arena_.data(), arena_.size(), mips);
++#endif
+ 	while (mips->downcount >= 0) {
+ 		// The block's offset into the IR arena, or 0 for none, or a replacement hook (handled by
+ 		// compiling a block).
+ 		const u32 offset = *mips->space->GetBlockShadowEntry(mips->pc);
+ 		static_assert(Memory::BLOCK_SHADOW_HOOK_NO_JIT == 1, "IR arena reserves offsets 0 and 1");
+ 		if (offset > Memory::BLOCK_SHADOW_HOOK_NO_JIT) {
++#ifdef __EMSCRIPTEN__
++			const int wasmFunc = useWasm ? wasmJit_.Lookup(offset) : 0;
++			if (wasmFunc > 0) {
++				const int entryPC = mips->pc;
++				mips->pc = wasmJit_.Run(wasmFunc, mips, arena_.data(), offset);
++				if (!mips->space->IsValid4AlignedAddress(mips->pc)) {
++					Core_ExecException(mips->pc, entryPC, ExecExceptionType::JUMP);
++					return;
++				}
++				continue;
++			}
++#endif
+ 			const IRInst *instPtr = arena_.data() + offset;
+ 			// First op is always, except when using breakpoints, downcount, to save one dispatch inside IRInterpret.
+ 			// This branch is very cpu-branch-predictor-friendly so this still beats the dispatch.
+@@ -637,7 +658,11 @@ inline void IRInterpreterJit::RunBlocksUntilDowncount() {
+ 				g_profileExits[((u64)profiledBlockNum << 16) | (u64)std::min(exitIndex, 0xFFFF)] += 1;
+ 			} else {
+ 				// Runs on through the blocks it can, as long as downcount lasts.
++#ifdef __EMSCRIPTEN__
++				mips->pc = IRInterpret(mips, instPtr, useWasm ? nullptr : arena_.data());
++#else
+ 				mips->pc = IRInterpret(mips, instPtr, arena_.data());
++#endif
+ 			}
+ 			// Note: this will "jump to zero" on a badly constructed block missing exits.
+ 			if (!mips->space->IsValid4AlignedAddress(mips->pc)) {
+diff --git a/Core/MIPS/IR/IRJit.h b/Core/MIPS/IR/IRJit.h
+index 42df71f68e..f2561d0f48 100644
+--- a/Core/MIPS/IR/IRJit.h
++++ b/Core/MIPS/IR/IRJit.h
+@@ -23,6 +23,7 @@
+ #include "Common/CommonTypes.h"
+ #include "Common/CPUDetect.h"
+ #include "Core/MIPS/JitCommon/JitBlockCache.h"
++#include "Core/MIPS/IR/IRWasmJit.h"
+ #include "Core/MIPS/JitCommon/JitCommon.h"
+ #include "Core/MIPS/IR/IRRegCache.h"
+ #include "Core/MIPS/IR/IRFrontend.h"
+@@ -292,6 +293,9 @@ class IRInterpreterJit : public IRJit {
+ 
+ 	// The blocks' IR. Offsets 0 and 1 are reserved, see RunBlocks.
+ 	std::vector<IRInst> arena_;
++#ifdef __EMSCRIPTEN__
++	IRWasmJit wasmJit_;
++#endif
+ };
+ 
+ }	// namespace MIPSComp
+diff --git a/Core/MIPS/IR/IRWasmJit.cpp b/Core/MIPS/IR/IRWasmJit.cpp
+new file mode 100644
+index 0000000000..43082430de
+--- /dev/null
++++ b/Core/MIPS/IR/IRWasmJit.cpp
+@@ -0,0 +1,1733 @@
++// IR -> WebAssembly backend for the Emscripten build. See IRWasmJit.h.
++
++#ifdef __EMSCRIPTEN__
++
++#include <cstddef>
++#include <algorithm>
++#include <cstdlib>
++#include <cstring>
++#include <functional>
++#include <unordered_map>
++#include <emscripten/em_js.h>
++#include <emscripten/emscripten.h>
++
++#include "Common/Log.h"
++#include "Core/MemMap.h"
++#include "Core/MIPS/IR/IRInterpreter.h"
++#include "Core/MIPS/MIPS.h"
++#include "Core/MIPS/IR/IRInst.h"
++#include "Core/MIPS/IR/IRJit.h"
++#include "Core/MIPS/MIPSVFPUUtils.h"
++#include "Core/HLE/HLE.h"
++#include "Core/HLE/ReplaceTables.h"
++#include "Core/MIPS/IR/IRWasmJit.h"
++
++// Compiles `len` bytes at `ptr` into a module whose exports f0..f{count-1} go to the table slots in `slots`
++// (0 = grow the table). Runs on the calling thread, which owns its own copy of the function table.
++EM_JS(int, irwasm_install, (const uint8_t *ptr, int len, int *slots, int count), {
++	try {
++		var bytes = HEAPU8.slice(ptr, ptr + len);
++		var inst = new WebAssembly.Instance(new WebAssembly.Module(bytes), { e: { m: wasmMemory, t: wasmTable } });
++		for (var i = 0; i < count; i++) {
++			var idx = HEAP32[(slots >> 2) + i];
++			if (idx == 0) {
++				idx = wasmTable.length;
++				wasmTable.grow(1);
++				HEAP32[(slots >> 2) + i] = idx;
++			}
++			wasmTable.set(idx, inst.exports['f' + i]);
++		}
++		return 1;
++	} catch (e) {
++		err('IRWasmJit: ' + e);
++		return 0;
++	}
++});
++
++// Grows the calling thread's function table by `count` empty slots and returns the first index.
++EM_JS(int, irwasm_reserve, (int count), {
++	try {
++		var base = wasmTable.length;
++		wasmTable.grow(count);
++		return base;
++	} catch (e) {
++		err('IRWasmJit: ' + e);
++		return 0;
++	}
++});
++
++// Identifies the JS realm (worker) of the calling thread: table slots are only valid in the realm that filled them.
++EM_JS(int, irwasm_token, (), {
++	if (!globalThis.__irwasmToken) globalThis.__irwasmToken = ((Math.random() * 2147483646) | 0) + 1;
++	return globalThis.__irwasmToken;
++});
++
++struct SysStat { int count = 0; double ms = 0.0; };
++static std::unordered_map<u32, SysStat> g_sysStats;
++static std::vector<std::pair<u32, SysStat>> g_sysSnapshot;
++
++namespace MIPSComp {
++
++static int g_opCounts[256];
++
++int IRWasmJit::mode = 1;
++int IRWasmJit::threshold = 50;
++int IRWasmJit::regionTotal = 0;
++int IRWasmJit::codeBytes = 0;
++int IRWasmJit::stats[8];
++double IRWasmJit::cpuMs = 0.0;
++double IRWasmJit::syscallMs = 0.0;
++int IRWasmJit::runs = 0;
++IRWasmCpuTimer::~IRWasmCpuTimer() { IRWasmJit::cpuMs += emscripten_get_now() - start; }
++// stats: 0 compiled blocks, 1 blocks with a fallback, 2 direct links (and install failures), 3 verify runs, 4 verify mismatches,
++//        5 IR ops compiled natively, 6 IR ops left to the interpreter, 7 table slots in use
++
++namespace {
++
++enum : uint8_t {
++	OP_UNREACHABLE = 0x00, OP_BLOCK = 0x02, OP_LOOP = 0x03, OP_BR = 0x0C, OP_BR_TABLE = 0x0E, OP_IF = 0x04, OP_ELSE = 0x05, OP_END = 0x0B, OP_RETURN = 0x0F,
++	OP_CALL_INDIRECT = 0x11, OP_RETURN_CALL_INDIRECT = 0x13, OP_DROP = 0x1A, OP_SELECT = 0x1B,
++	OP_LOCAL_GET = 0x20, OP_LOCAL_SET = 0x21, OP_LOCAL_TEE = 0x22,
++	OP_I32_LOAD = 0x28, OP_I64_LOAD = 0x29, OP_F32_LOAD = 0x2A,
++	OP_I32_LOAD8_S = 0x2C, OP_I32_LOAD8_U = 0x2D, OP_I32_LOAD16_S = 0x2E, OP_I32_LOAD16_U = 0x2F,
++	OP_I32_STORE = 0x36, OP_I64_STORE = 0x37, OP_F32_STORE = 0x38, OP_I32_STORE8 = 0x3A, OP_I32_STORE16 = 0x3B,
++	OP_I32_CONST = 0x41, OP_F32_CONST = 0x43,
++	OP_I32_EQZ = 0x45, OP_I32_EQ = 0x46, OP_I32_NE = 0x47, OP_I32_LT_S = 0x48, OP_I32_LT_U = 0x49,
++	OP_I32_GT_S = 0x4A, OP_I32_GT_U = 0x4B, OP_I32_LE_S = 0x4C, OP_I32_LE_U = 0x4D, OP_I32_GE_S = 0x4E,
++	OP_F32_EQ = 0x5B, OP_F32_NE = 0x5C, OP_F32_LT = 0x5D, OP_F32_GT = 0x5E, OP_F32_LE = 0x5F, OP_F32_GE = 0x60,
++	OP_I32_CLZ = 0x67, OP_I32_ADD = 0x6A, OP_I32_SUB = 0x6B, OP_I32_MUL_ = 0x6C, OP_I32_DIV_S = 0x6D, OP_I32_DIV_U = 0x6E,
++	OP_I32_REM_S = 0x6F, OP_I32_REM_U = 0x70, OP_I32_AND = 0x71, OP_I32_OR = 0x72, OP_I32_XOR = 0x73,
++	OP_I32_SHL = 0x74, OP_I32_SHR_S = 0x75, OP_I32_SHR_U = 0x76, OP_I32_ROTR = 0x78,
++	OP_I64_CONST = 0x42, OP_I64_ADD = 0x7C, OP_I64_SUB = 0x7D, OP_I64_MUL = 0x7E, OP_I64_OR = 0x84, OP_I64_SHL = 0x86,
++	OP_I64_SHR_U = 0x88, OP_I32_WRAP_I64 = 0xA7,
++	OP_F32_ABS = 0x8B, OP_F32_NEG = 0x8C, OP_F32_SQRT = 0x91, OP_F32_ADD = 0x92, OP_F32_SUB = 0x93,
++	OP_F32_MUL = 0x94, OP_F32_DIV = 0x95,
++	OP_I64_EXTEND_I32_S = 0xAC, OP_I64_EXTEND_I32_U = 0xAD, OP_F32_CONVERT_I32_S = 0xB2,
++	OP_I32_REINTERPRET_F32 = 0xBC, OP_F32_REINTERPRET_I32 = 0xBE,
++	OP_I32_EXTEND8_S = 0xC0, OP_I32_EXTEND16_S = 0xC1,
++	OP_SIMD = 0xFD,
++	BT_VOID = 0x40, T_I32 = 0x7F, T_I64 = 0x7E, T_F32 = 0x7D,
++};
++
++// Locals of every generated function: params, then scratch.
++enum : uint32_t {
++	L_MIPS = 0, L_ARENA = 1,
++	L_I0 = 2, L_I1, L_I2, L_I3, L_I4,
++	L_L0 = 7,
++	L_F0 = 8, L_F1, L_F2, L_F3,
++	L_C0 = 12,  // first local of the register cache
++};
++
++#ifdef MASKED_PSP_MEMORY
++const uint32_t MEM_MASK = Memory::MEMVIEW32_MASK;
++#else
++const uint32_t MEM_MASK = 0xFFFFFFFF;
++#endif
++
++// Types of the generated module.
++enum : uint32_t {
++	TYPE_BLOCK = 0,     // (mips, arena) -> pc
++	TYPE_INTERP = 1,    // IRInterpret(mips, inst, chainArena) -> pc
++	TYPE_RUN_OP = 2,    // RunOneOp(mips, inst)
++	TYPE_MIRROR = 3,    // Memory::DepthMirroredSlow(address) -> address
++	TYPE_DOT = 4,       // vfpu_dot(a, b) -> float
++	TYPE_MULTI_DOT = 5, // vfpu_multi_dot(out, block, v, terms, transposed)
++	TYPE_F1 = 6,        // vfpu_sin(x) and the like -> float
++};
++
++// One op through the interpreter, whatever it does to the state. The ExitToPC only makes it return.
++void RunOneOp(MIPSState *mips, const IRInst *inst) {
++	g_opCounts[(int)inst->op]++;
++	IRInst prog[2] = { *inst, {} };
++	prog[1].op = IROp::ExitToPC;
++	IRInterpret(mips, prog);
++}
++
++// Ops that run that way. All of them continue at the next op, unlike the control ops left to Fallback.
++}  // namespace
++int g_wasmNativeMask = 0xF;  // 1 rounding, 2 vfpu functions, 4 FMin/FMax, 8 Vec4Min/Max (emuflow_wasmjit_native)
++namespace {
++bool CompiledOnMobile(IROp op) {
++	switch (op) {
++	case IROp::FTrunc: case IROp::FRound: case IROp::FCeil: case IROp::FFloor: return (g_wasmNativeMask & 1) != 0;
++	case IROp::FSin: case IROp::FCos: case IROp::FRSqrt: case IROp::FRecip: case IROp::FAsin: return (g_wasmNativeMask & 2) != 0;
++	case IROp::FMin: case IROp::FMax: return (g_wasmNativeMask & 4) != 0;
++	case IROp::Vec4Min: case IROp::Vec4Max: return (g_wasmNativeMask & 8) != 0;
++	default:
++		return false;
++	}
++}
++
++bool RunsThroughInterpreter(IROp op) {
++	if (CompiledOnMobile(op))
++		return false;
++	switch (op) {
++	case IROp::Vec4VfpuCross: case IROp::FFloatToHalf2:
++	case IROp::ReverseBits:
++	case IROp::LoadKernel8: case IROp::LoadKernel8Ext: case IROp::LoadKernel16: case IROp::LoadKernel16Ext: case IROp::LoadKernel32:
++	case IROp::StoreKernel8: case IROp::StoreKernel16: case IROp::StoreKernel32:
++	case IROp::FMin: case IROp::FMax:
++	case IROp::FRound: case IROp::FTrunc: case IROp::FCeil: case IROp::FFloor:
++	case IROp::FCvtWS: case IROp::FCvtScaledWS:
++	case IROp::Vec4Min: case IROp::Vec4Max: case IROp::Vec4Slt: case IROp::Vec4Sge: case IROp::Vec4CvtScaledSW:
++	case IROp::Vec4DuplicateUpperBitsAndShift1:
++	case IROp::FSin: case IROp::FCos: case IROp::FRSqrt: case IROp::FRecip: case IROp::FAsin: case IROp::FVSqrt:
++	case IROp::FExp2: case IROp::FLog2: case IROp::FHalfToFloat: case IROp::FSinCos:
++	case IROp::Syscall: case IROp::SyscallUnresolved: case IROp::CallReplacement: case IROp::Interpret:
++		return true;
++	default:
++		return false;
++	}
++}
++
++// Verify-mode store journal: count at [0], entries of 32 bytes from +16 (masked address, then 16 old bytes at +16).
++const uint32_t JOURNAL_ENTRY = 32;
++const uint32_t JOURNAL_MAX = 1024;
++alignas(16) uint8_t g_journal[16 + JOURNAL_ENTRY * JOURNAL_MAX];
++alignas(16) uint8_t g_journalNew[16 * JOURNAL_MAX];
++
++struct Emitter {
++	std::vector<uint8_t> b;
++
++	void u8(uint8_t v) { b.push_back(v); }
++	void uleb(uint32_t v) {
++		do {
++			uint8_t byte = v & 0x7F;
++			v >>= 7;
++			if (v) byte |= 0x80;
++			b.push_back(byte);
++		} while (v);
++	}
++	void sleb(int32_t v) {
++		bool more = true;
++		while (more) {
++			uint8_t byte = v & 0x7F;
++			v >>= 7;
++			if ((v == 0 && !(byte & 0x40)) || (v == -1 && (byte & 0x40)))
++				more = false;
++			else
++				byte |= 0x80;
++			b.push_back(byte);
++		}
++	}
++	void op(uint8_t o) { b.push_back(o); }
++	void i32c(uint32_t v) { op(OP_I32_CONST); sleb((int32_t)v); }
++	void get(uint32_t l) { op(OP_LOCAL_GET); uleb(l); }
++	void set(uint32_t l) { op(OP_LOCAL_SET); uleb(l); }
++	void tee(uint32_t l) { op(OP_LOCAL_TEE); uleb(l); }
++	void mem(uint8_t o, uint32_t align, uint32_t offset) { op(o); uleb(align); uleb(offset); }
++	void simdMem(uint32_t subop, uint32_t offset) { op(OP_SIMD); uleb(subop); uleb(0); uleb(offset); }
++	void str(const char *s) { size_t n = strlen(s); uleb((uint32_t)n); b.insert(b.end(), s, s + n); }
++	void bytes(const std::vector<uint8_t> &v) { b.insert(b.end(), v.begin(), v.end()); }
++};
++
++// MIPSState as an array of 32-bit words ("slots"). IR register numbers are slot numbers (r[] starts the state,
++// see IRInst.h), f[i] is slot 32 + i, and the named fields (lo, hi, pc...) are slots too.
++inline uint32_t SR(uint32_t i) { return i; }
++inline uint32_t SF(uint32_t i) { return (uint32_t)offsetof(MIPSState, f) / 4 + i; }
++const uint32_t S_LO = (uint32_t)offsetof(MIPSState, lo) / 4;
++const uint32_t S_HI = (uint32_t)offsetof(MIPSState, hi) / 4;
++const uint32_t S_PC = (uint32_t)offsetof(MIPSState, pc) / 4;
++const uint32_t S_FCR31 = (uint32_t)offsetof(MIPSState, fcr31) / 4;
++const uint32_t S_FPCOND = (uint32_t)offsetof(MIPSState, fpcond) / 4;
++const uint32_t S_DOWNCOUNT = (uint32_t)offsetof(MIPSState, downcount) / 4;
++const uint32_t S_LLBIT = (uint32_t)offsetof(MIPSState, llBit) / 4;
++inline uint32_t SV(uint32_t i) { return (uint32_t)offsetof(MIPSState, vfpuCtrl) / 4 + i; }
++const uint32_t NUM_SLOTS = (uint32_t)offsetof(MIPSState, debugCount) / 4;
++
++static_assert(offsetof(MIPSState, r) == 0, "IR register numbers assume r[] at the start of MIPSState");
++static_assert(offsetof(MIPSState, lo) == offsetof(MIPSState, pc) + 4 && offsetof(MIPSState, hi) == offsetof(MIPSState, lo) + 4, "lo/hi");
++static_assert(offsetof(MIPSState, downcount) % 4 == 0 && offsetof(MIPSState, llBit) % 4 == 0, "slot alignment");
++static_assert(sizeof(IRInst) == 8, "IRInst layout");
++
++// A block of a region: [offset, end) in the arena, and its PSP address. The block shadow at addr holds offset while it's valid.
++struct RegionBlock {
++	u32 offset, end, addr;
++};
++
++inline bool IsConstExit(IROp op) {
++	switch (op) {
++	case IROp::ExitToConst:
++	case IROp::ExitToConstIfEq: case IROp::ExitToConstIfNeq: case IROp::ExitToConstIfGtZ:
++	case IROp::ExitToConstIfGeZ: case IROp::ExitToConstIfLtZ: case IROp::ExitToConstIfLeZ:
++	case IROp::OptExitToConstIfEqElse: case IROp::OptExitToConstIfNeqElse: case IROp::OptExitToConstIfGtZElse:
++	case IROp::OptExitToConstIfGeZElse: case IROp::OptExitToConstIfLtZElse: case IROp::OptExitToConstIfLeZElse:
++		return true;
++	default:
++		return false;
++	}
++}
++
++class BlockCompiler {
++public:
++	BlockCompiler(Emitter &e, const Memory::AddressSpace &space, uint32_t memBase, uint32_t interpIdx, uint32_t journal, uint32_t entries, uint32_t mips)
++		: out_(e), mips_(mips), space_(space), base_(memBase), interp_(interpIdx), journal_(journal), entries_(entries) {
++		memset(local_, 0, sizeof(local_));
++		memset(dirty_, 0, sizeof(dirty_));
++	}
++
++	// Emits one function body (locals + code) for the region, entered at its first block. The blocks come in reverse postorder,
++	// so most exits go forward: those are a br out of nested blocks. Exits back go around a loop, with a br_table if any of them
++	// goes to another block than the first. Returns false when the first op is not native.
++	bool Compile(const IRInst *arena, const std::vector<RegionBlock> &region, bool *pure) {
++		region_ = &region;
++		const int count = (int)region.size();
++		edges_.assign(count, 0);
++		snapshots_.assign(count, Snapshot());
++		for (int b = 0; b < count; b++) {
++			for (u32 k = region[b].offset; k < region[b].end; k++) {
++				if (!IsConstExit(arena[k].op))
++					continue;
++				const int target = FindInRegion(arena[k].constant);
++				if (target < 0)
++					continue;
++				edges_[target]++;
++				if (target <= b) {
++					loops_ = true;
++					edges_[target]++;  // Never inherits registers.
++					if (target > 0)
++						table_ = true;
++				}
++			}
++		}
++		if (loops_) {
++			e_.op(OP_LOOP); e_.u8(BT_VOID);
++		}
++		for (int b = table_ ? 0 : 1; b < count; b++) {
++			e_.op(OP_BLOCK); e_.u8(BT_VOID);
++		}
++		if (table_) {
++			state_ = L_C0 + numCached_++;
++			localTypes_.push_back(T_I32);
++			e_.get(state_);
++			e_.op(OP_BR_TABLE); e_.uleb(count - 1);
++			for (int b = 0; b < count; b++)
++				e_.uleb(b);
++		}
++
++		bool isPure = true;
++		uint32_t native = 0;
++		uint32_t stores = 0;
++		bool firstNative = false;
++		for (current_ = 0; current_ < count; current_++) {
++			if (current_ > 0 || table_)
++				e_.op(OP_END);
++			Restore(snapshots_[current_]);
++			pcSet_ = false;
++			endsWithExit_ = false;
++			const uint32_t end = region[current_].end;
++			uint32_t i = region[current_].offset;
++			for (; i < end; i++) {
++				const IRInst &inst = arena[i];
++				if (IsStore(inst.op) && (!journal_ || ++stores > JOURNAL_MAX / 2))
++					isPure = false;
++				index_ = i;
++				if (RunsThroughInterpreter(inst.op)) {
++					RunOp();
++					isPure = false;
++				} else if (!Op(inst)) {
++					break;
++				}
++				if (current_ == 0)
++					firstNative = true;
++				native++;
++			}
++			if (i < end || !endsWithExit_) {
++				// Hand the rest of the block (or the fall-through) to the interpreter.
++				Fallback(i);
++				isPure = false;
++				IRWasmJit::stats[1]++;
++			}
++			IRWasmJit::stats[6] += end - i;
++		}
++		IRWasmJit::stats[5] += native;
++		if (loops_)
++			e_.op(OP_END);
++		e_.op(OP_UNREACHABLE);
++		e_.op(OP_END);
++		if (bad_)
++			return false;
++
++		// Locals: 5 x i32, 1 x i64, 4 x f32, then one i32 per cached slot.
++		Emitter body;
++		// The cache's locals in runs of one type, in index order.
++		std::vector<std::pair<uint32_t, uint8_t>> runs;
++		for (uint8_t t : localTypes_) {
++			if (!runs.empty() && runs.back().second == t) runs.back().first++;
++			else runs.push_back({ 1, t });
++		}
++		body.uleb(3 + (uint32_t)runs.size());
++		body.uleb(5); body.u8(T_I32);
++		body.uleb(1); body.u8(T_I64);
++		body.uleb(4); body.u8(T_F32);
++		for (auto &run : runs) { body.uleb(run.first); body.u8(run.second); }
++		body.bytes(e_.b);
++		out_.uleb((uint32_t)body.b.size());
++		out_.bytes(body.b);
++		*pure = isPure;
++		return firstNative;
++	}
++
++private:
++	Emitter &out_;
++	const Memory::AddressSpace &space_;
++	Emitter e_;
++	uint32_t index_ = 0;
++	uint32_t mips_ = 0;  // address of the MIPSState
++
++	// ---- Region ----
++	// The register cache on the way into a block with a single way in, left by the block before it.
++	struct Snapshot {
++		bool valid = false;
++		std::vector<std::pair<uint32_t, uint32_t>> locals;  // slot, local
++		std::vector<bool> dirty;
++	};
++	const std::vector<RegionBlock> *region_ = nullptr;
++	std::vector<int> edges_;  // ways into each block from inside the region
++	std::vector<Snapshot> snapshots_;
++	int current_ = 0;
++	bool loops_ = false;
++	bool table_ = false;
++	uint32_t state_ = 0;
++	bool pcSet_ = false;  // mips->pc is right for this block (exits inside the region don't store it)
++
++	int FindInRegion(u32 addr) const {
++		for (size_t i = 0; i < region_->size(); i++) {
++			if ((*region_)[i].addr == addr)
++				return (int)i;
++		}
++		return -1;
++	}
++	void Save(Snapshot &s) {
++		s.valid = true;
++		s.locals.clear();
++		s.dirty.clear();
++		for (uint32_t slot : cached_) {
++			s.locals.push_back({ slot, local_[slot] });
++			s.dirty.push_back(dirty_[slot]);
++		}
++	}
++	void Restore(const Snapshot &s) {
++		ClearCache();
++		for (size_t i = 0; i < s.locals.size(); i++) {
++			const uint32_t slot = s.locals[i].first;
++			local_[slot] = s.locals[i].second;
++			dirty_[slot] = s.dirty[i];
++			cached_.push_back(slot);
++		}
++	}
++	void ClearCache() {
++		for (uint32_t slot : cached_) {
++			local_[slot] = 0;
++			dirty_[slot] = false;
++		}
++		cached_.clear();
++	}
++	// Before anything that may look at mips->pc: the block's address, unless the block has set it.
++	void NeedPC() {
++		if (pcSet_ || branchDepth_ > 0)
++			return;
++		pcSet_ = true;
++		e_.i32c((*region_)[current_].addr);
++		put(S_PC);
++	}
++	// Leave for a block of the region, if downcount lasts and it hasn't been invalidated.
++	void exitInside(u32 target, int block) {
++		const bool inherits = edges_[block] == 1;
++		if (!inherits)
++			Flush();
++		get(S_DOWNCOUNT); e_.i32c(0); e_.op(OP_I32_GE_S);
++		e_.i32c(0); e_.mem(OP_I32_LOAD, 2, (uint32_t)(uintptr_t)space_.GetBlockShadowEntry(target));
++		e_.i32c((*region_)[block].offset); e_.op(OP_I32_EQ);
++		e_.op(OP_I32_AND);
++		if (journal_) {
++			e_.i32c(journal_); e_.mem(OP_I32_LOAD, 2, 0); e_.i32c(JOURNAL_MAX / 2); e_.op(OP_I32_LT_U);
++			e_.op(OP_I32_AND);
++		}
++		If();
++		if (block > current_) {
++			e_.op(OP_BR); e_.uleb(block - current_ - 1 + branchDepth_);
++		} else {
++			if (table_) {
++				e_.i32c(block); e_.set(state_);
++			}
++			e_.op(OP_BR); e_.uleb((int)region_->size() - 1 - current_ + branchDepth_);
++		}
++		End();
++		if (inherits) {
++			Save(snapshots_[block]);
++			Flush();
++		}
++		e_.i32c(target); e_.op(OP_RETURN);
++	}
++
++	uint32_t base_;
++	uint32_t interp_;
++	uint32_t journal_;
++	uint32_t entries_;  // Address of IRWasmJit's table by arena offset, or 0 for no chaining.
++	bool endsWithExit_ = false;
++	bool bad_ = false;  // an op used a register outside MIPSState: leave the block to the interpreter
++	int branchDepth_ = 0;
++
++	// Slot cache: local_[slot] = local index (0 = not cached), dirty_ = local newer than MIPSState.
++	uint32_t local_[NUM_SLOTS];
++	bool dirty_[NUM_SLOTS];
++	std::vector<uint32_t> cached_;
++	uint32_t numCached_ = 0;
++	std::vector<uint8_t> localTypes_;  // by cache local, in index order
++
++	static bool IsStore(IROp op) {
++		switch (op) {
++		case IROp::Store8: case IROp::Store16: case IROp::Store32: case IROp::Store32Left: case IROp::Store32Right:
++		case IROp::Store32Conditional: case IROp::StoreFloat: case IROp::StoreVec4:
++			return true;
++		default:
++			return false;
++		}
++	}
++
++	// ---- Slot cache ----
++
++	static bool IsFloatSlot(uint32_t slot) {
++		return (slot >= SF(0) && slot < SF(160)) || (slot >= (uint32_t)offsetof(MIPSState, vt) / 4 && slot < (uint32_t)offsetof(MIPSState, vt) / 4 + 16);
++	}
++	uint32_t NewLocal(uint32_t slot) {
++		local_[slot] = L_C0 + numCached_++;
++		localTypes_.push_back(IsFloatSlot(slot) ? T_F32 : T_I32);
++		cached_.push_back(slot);
++		return local_[slot];
++	}
++	// Load the slot from MIPSState in its cache type.
++	void LoadSlot(uint32_t slot) {
++		e_.i32c(0);
++		e_.mem(IsFloatSlot(slot) ? OP_F32_LOAD : OP_I32_LOAD, 2, mips_ + slot * 4);
++	}
++	// Push the slot as i32.
++	// Push the slot in its cache type (f32 for float slots).
++	void getRaw(uint32_t slot) {
++		if (local_[slot]) {
++			e_.get(local_[slot]);
++		} else if (branchDepth_ > 0) {
++			// Not cached, so MIPSState is current. Don't start caching in only one path of a branch.
++			LoadSlot(slot);
++		} else {
++			LoadSlot(slot); e_.tee(NewLocal(slot));
++		}
++	}
++	void get(uint32_t slot) {
++		if (slot >= NUM_SLOTS) { bad_ = true; e_.i32c(0); return; }
++		getRaw(slot);
++		if (IsFloatSlot(slot)) e_.op(OP_I32_REINTERPRET_F32);
++	}
++	void getF(uint32_t slot) {
++		if (slot >= NUM_SLOTS) { bad_ = true; F32Const(0.0f); return; }
++		getRaw(slot);
++		if (!IsFloatSlot(slot)) e_.op(OP_F32_REINTERPRET_I32);
++	}
++	// Pop an i32 into the slot.
++	// Pop a value of the slot's cache type into it.
++	void putRaw(uint32_t slot) {
++		if (!local_[slot]) {
++			_dbg_assert_(branchDepth_ == 0);
++			NewLocal(slot);
++		}
++		e_.set(local_[slot]);
++		dirty_[slot] = true;
++	}
++	void put(uint32_t slot) {
++		if (slot >= NUM_SLOTS) { bad_ = true; e_.op(OP_DROP); return; }
++		if (IsFloatSlot(slot)) e_.op(OP_F32_REINTERPRET_I32);
++		putRaw(slot);
++	}
++	void putF(uint32_t slot) {
++		if (slot >= NUM_SLOTS) { bad_ = true; e_.op(OP_DROP); return; }
++		if (!IsFloatSlot(slot)) e_.op(OP_I32_REINTERPRET_F32);
++		putRaw(slot);
++	}
++	// Before a branch that writes (or reads) these slots: make them cached in both paths.
++	void Prepare(std::initializer_list<uint32_t> slots) {
++		for (uint32_t slot : slots) {
++			if (slot < NUM_SLOTS && !local_[slot]) {
++				LoadSlot(slot); e_.set(NewLocal(slot));
++			}
++		}
++	}
++	void If(uint8_t type = BT_VOID) { e_.op(OP_IF); e_.u8(type); branchDepth_++; }
++	void Else() { e_.op(OP_ELSE); }
++	void End() { e_.op(OP_END); branchDepth_--; }
++	// Write dirty slots back (they stay cached and dirty for the code that follows in this path).
++	void Flush() {
++		for (uint32_t slot : cached_) {
++			if (dirty_[slot]) {
++				e_.i32c(0); e_.get(local_[slot]); e_.mem(IsFloatSlot(slot) ? OP_F32_STORE : OP_I32_STORE, 2, mips_ + slot * 4);
++			}
++		}
++	}
++
++	void Fallback(uint32_t index) {
++		NeedPC();
++		Flush();
++		e_.get(L_MIPS);
++		e_.get(L_ARENA);
++		e_.i32c(index * (uint32_t)sizeof(IRInst));
++		e_.op(OP_I32_ADD);
++		e_.i32c(0);  // No chaining: the dispatcher decides what runs next.
++		e_.i32c(interp_);
++		e_.op(OP_CALL_INDIRECT); e_.uleb(TYPE_INTERP); e_.uleb(0);
++		e_.op(OP_RETURN);
++	}
++
++	// Drop a slot from the cache. Call Flush first, so that MIPSState holds its value.
++	void Forget(uint32_t slot) {
++		if (slot >= NUM_SLOTS || !local_[slot])
++			return;
++		local_[slot] = 0;
++		dirty_[slot] = false;
++		cached_.erase(std::find(cached_.begin(), cached_.end(), slot));
++	}
++	void roundToInt(const IRInst &inst, uint8_t roundOp) {
++		getF(SF(inst.src1)); e_.op(roundOp); e_.set(L_F0);
++		e_.get(L_F0); e_.op(0xFC); e_.uleb(0);  // i32.trunc_sat_f32_s
++		e_.i32c(0x7FFFFFFF);
++		e_.get(L_F0); e_.get(L_F0); e_.op(OP_F32_EQ);  // not NaN: the conversion, else 0x7FFFFFFF
++		e_.op(OP_SELECT);
++		put(SF(inst.dest));
++	}
++	void callF1(const IRInst &inst, float (*fn)(float)) {
++		getF(SF(inst.src1));
++		e_.i32c((uint32_t)(uintptr_t)fn);
++		e_.op(OP_CALL_INDIRECT); e_.uleb(TYPE_F1); e_.uleb(0);
++		putF(SF(inst.dest));
++	}
++	// vfpu_minmax_key of the i32 in the local.
++	void minMaxKey(uint32_t l) {
++		e_.get(l); e_.get(l); e_.i32c(31); e_.op(OP_I32_SHR_S); e_.i32c(1); e_.op(OP_I32_SHR_U); e_.op(OP_I32_XOR);
++		e_.i32c(0);
++		e_.get(l); e_.i32c(0x7F800000); e_.op(OP_I32_AND);
++		e_.op(OP_SELECT);
++	}
++	// vmin/vmax by key, like the interpreter. All lanes are computed before any is written (dest may be a source).
++	void minMax(uint32_t dest, uint32_t src1, uint32_t src2, uint32_t lanes, bool isMax) {
++		for (uint32_t i = 0; i < lanes; i++) {
++			get(SF(src1 + i)); e_.set(L_I3);
++			get(SF(src2 + i)); e_.set(L_I4);
++			e_.get(L_I3); e_.get(L_I4);
++			minMaxKey(L_I3); minMaxKey(L_I4);
++			e_.op(isMax ? OP_I32_GT_S : OP_I32_LT_S);
++			e_.op(OP_SELECT);
++		}
++		for (uint32_t i = lanes; i-- > 0;)
++			put(SF(dest + i));
++	}
++	// vfpu_clamp(v, min, 1.0f): NaN stays, and -0.0 becomes +0.0 when min is +0.0.
++	void clampF(const IRInst &inst, uint32_t minBits, float minValue) {
++		get(SF(inst.src1)); e_.set(L_I0);
++		e_.i32c(0x3F800000);
++		e_.i32c(minBits); e_.get(L_I0);
++		e_.get(L_I0); e_.op(OP_F32_REINTERPRET_I32); F32Const(minValue); e_.op(OP_F32_LE);
++		e_.op(OP_SELECT);
++		e_.get(L_I0); e_.op(OP_F32_REINTERPRET_I32); F32Const(1.0f); e_.op(OP_F32_GE);
++		e_.op(OP_SELECT);
++		put(SF(inst.dest));
++	}
++
++	// The interpreter may change anything in MIPSState (a syscall can even switch threads): write back, forget the cache.
++	void RunOp() {
++		endsWithExit_ = false;
++		NeedPC();
++		Flush();
++		ClearCache();
++		e_.get(L_MIPS);
++		e_.get(L_ARENA);
++		e_.i32c(index_ * (uint32_t)sizeof(IRInst));
++		e_.op(OP_I32_ADD);
++		e_.i32c((uint32_t)(uintptr_t)&RunOneOp);
++		e_.op(OP_CALL_INDIRECT); e_.uleb(TYPE_RUN_OP); e_.uleb(0);
++	}
++
++	// ---- PSP memory ----
++
++	// Verify mode: before a store to the masked PSP address in local `l`, append {address, 16 old bytes} to the
++	// journal so the block's writes can be undone and replayed through the interpreter.
++	void Journal(uint32_t l) {
++		if (!journal_)
++			return;
++		e_.i32c(journal_); e_.mem(OP_I32_LOAD, 2, 0); e_.i32c(JOURNAL_ENTRY); e_.op(OP_I32_MUL_);
++		e_.i32c(journal_ + 16); e_.op(OP_I32_ADD); e_.set(L_I4);
++		e_.get(L_I4); e_.get(l); e_.mem(OP_I32_STORE, 2, 0);
++		e_.get(L_I4); e_.get(l); e_.simdMem(0x00, base_); e_.simdMem(0x0B, 16);
++		e_.i32c(journal_); e_.i32c(journal_); e_.mem(OP_I32_LOAD, 2, 0); e_.i32c(1); e_.op(OP_I32_ADD); e_.mem(OP_I32_STORE, 2, 0);
++	}
++	// PSP address -> (x & MEM_MASK) on the stack; Memory::base goes into the memarg offset.
++	void addr(const IRInst &inst, uint32_t mask = MEM_MASK) {
++		get(SR(inst.src1));
++		if (inst.constant) { e_.i32c(inst.constant); e_.op(OP_I32_ADD); }
++		e_.i32c(mask); e_.op(OP_I32_AND);
++	}
++	void storeAddr(const IRInst &inst) { addr(inst); e_.set(L_I3); Journal(L_I3); e_.get(L_I3); }
++	// Like addr, for 16-bit accesses: VRAM's depth mirrors go through Memory::DepthMirrored16.
++	void addr16(const IRInst &inst) {
++		get(SR(inst.src1));
++		if (inst.constant) { e_.i32c(inst.constant); e_.op(OP_I32_ADD); }
++		e_.set(L_I0);
++		e_.get(L_I0); e_.i32c(0xBFA00000); e_.op(OP_I32_AND); e_.i32c(0x04200000); e_.op(OP_I32_EQ);
++		If(T_I32);
++		e_.get(L_I0); e_.i32c((uint32_t)(uintptr_t)&Memory::DepthMirroredSlow);
++		e_.op(OP_CALL_INDIRECT); e_.uleb(TYPE_MIRROR); e_.uleb(0);
++		Else();
++		e_.get(L_I0);
++		End();
++		e_.i32c(MEM_MASK); e_.op(OP_I32_AND);
++	}
++	// Bits of the slot, or 0 for a negative lane (the 31-bit packs).
++	void clampedLane(uint32_t slot) {
++		get(slot); e_.set(L_I0);
++		e_.get(L_I0); e_.i32c(0); e_.get(L_I0); e_.i32c(0); e_.op(OP_I32_GE_S); e_.op(OP_SELECT);
++	}
++
++	// ---- Op helpers ----
++
++	void binR(const IRInst &inst, uint8_t o) { get(SR(inst.src1)); get(SR(inst.src2)); e_.op(o); put(SR(inst.dest)); }
++	void binRC(const IRInst &inst, uint8_t o) { get(SR(inst.src1)); e_.i32c(inst.constant); e_.op(o); put(SR(inst.dest)); }
++	void unR(const IRInst &inst, uint8_t o) { get(SR(inst.src1)); e_.op(o); put(SR(inst.dest)); }
++	void shiftImm(const IRInst &inst, uint8_t o) { get(SR(inst.src1)); e_.i32c(inst.src2); e_.op(o); put(SR(inst.dest)); }
++	void shiftReg(const IRInst &inst, uint8_t o) {
++		get(SR(inst.src1)); get(SR(inst.src2)); e_.i32c(31); e_.op(OP_I32_AND); e_.op(o); put(SR(inst.dest));
++	}
++	void binF(const IRInst &inst, uint8_t o) { getF(SF(inst.src1)); getF(SF(inst.src2)); e_.op(o); putF(SF(inst.dest)); }
++	void unF(const IRInst &inst, uint8_t o) { getF(SF(inst.src1)); e_.op(o); putF(SF(inst.dest)); }
++	// Run the block at the PC in L_I0 right away if it's compiled and downcount lasts, like IR_EXIT in the interpreter.
++	// shadowAddr: address of its block shadow entry when the target is known here, or 0.
++	void chain(uint32_t shadowAddr) {
++		get(S_DOWNCOUNT); e_.i32c(0); e_.op(OP_I32_GE_S);
++		If();
++		if (shadowAddr) {
++			e_.i32c(0); e_.mem(OP_I32_LOAD, 2, shadowAddr);
++		} else {
++			e_.get(L_I0); e_.i32c(Memory::BLOCK_SHADOW_ENTRY_MASK); e_.op(OP_I32_AND);
++			e_.mem(OP_I32_LOAD, 2, (uint32_t)(uintptr_t)space_.blockShadow);
++		}
++		e_.i32c(2); e_.op(OP_I32_SHL); e_.i32c((IRWasmJit::ENTRIES - 1) << 2); e_.op(OP_I32_AND);
++		e_.mem(OP_I32_LOAD, 2, entries_);
++		e_.tee(L_I1); e_.i32c(0); e_.op(OP_I32_GT_S);
++		If();
++		e_.i32c(0); e_.get(L_I0); e_.mem(OP_I32_STORE, 2, mips_ + S_PC * 4);
++		e_.get(L_MIPS); e_.get(L_ARENA); e_.get(L_I1);
++		e_.op(OP_RETURN_CALL_INDIRECT); e_.uleb(TYPE_BLOCK); e_.uleb(0);
++		End();
++		End();
++	}
++	void exitTo(u32 target) {
++		const int block = FindInRegion(target);
++		if (block >= 0) {
++			exitInside(target, block);
++			return;
++		}
++		Flush();
++		if (entries_ && space_.IsValid4AlignedAddress(target)) {
++			e_.i32c(target); e_.set(L_I0);
++			chain((uint32_t)(uintptr_t)space_.GetBlockShadowEntry(target));
++		}
++		e_.i32c(target); e_.op(OP_RETURN);
++	}
++	// Leave for the PC on the stack. A bad one goes back to the dispatcher, which raises the exception.
++	void exitToStack() {
++		e_.set(L_I0);
++		Flush();
++		if (entries_) {
++			e_.get(L_I0); e_.i32c(3); e_.op(OP_I32_AND); e_.op(OP_I32_EQZ);
++			If();
++			chain(0);
++			End();
++		}
++		e_.get(L_I0); e_.op(OP_RETURN);
++	}
++	void exitIf(const IRInst &inst, uint8_t cmp, bool withZero) {
++		get(SR(inst.src1));
++		if (withZero) e_.i32c(0); else get(SR(inst.src2));
++		e_.op(cmp);
++		If();
++		exitTo(inst.constant);
++		End();
++	}
++	// Vec4 lane by lane, in the same order as the C loops of the interpreter (dest may alias a source).
++	void vec4F(const IRInst &inst, uint8_t o) {
++		for (uint32_t i = 0; i < 4; i++) { getF(SF(inst.src1 + i)); getF(SF(inst.src2 + i)); e_.op(o); putF(SF(inst.dest + i)); }
++	}
++	void vec4UnF(const IRInst &inst, uint8_t o) {
++		for (uint32_t i = 0; i < 4; i++) { getF(SF(inst.src1 + i)); e_.op(o); putF(SF(inst.dest + i)); }
++	}
++	// Read n slots first, then write them (for ops where dest may overlap the sources).
++	void copyLanes(const uint32_t *src, uint32_t dest, uint32_t n) {
++		for (uint32_t i = 0; i < n; i++) { get(src[i]); e_.set(L_I0 + i); }
++		for (uint32_t i = 0; i < n; i++) { e_.get(L_I0 + i); put(dest + i); }
++	}
++	// my_isnan / my_isinf / my_isnanorinf on the bits in local l.
++	void isNanBits(uint32_t l) { e_.get(l); e_.i32c(0x7FFFFFFF); e_.op(OP_I32_AND); e_.i32c(0x7F800000); e_.op(OP_I32_GT_U); }
++	void isInfBits(uint32_t l) { e_.get(l); e_.i32c(0x7FFFFFFF); e_.op(OP_I32_AND); e_.i32c(0x7F800000); e_.op(OP_I32_EQ); }
++	void isNanOrInfBits(uint32_t l) { e_.get(l); e_.i32c(0x7F800000); e_.op(OP_I32_AND); e_.i32c(0x7F800000); e_.op(OP_I32_EQ); }
++	void product64(const IRInst &inst, bool isSigned) {
++		get(SR(inst.src1)); e_.op(isSigned ? OP_I64_EXTEND_I32_S : OP_I64_EXTEND_I32_U);
++		get(SR(inst.src2)); e_.op(isSigned ? OP_I64_EXTEND_I32_S : OP_I64_EXTEND_I32_U);
++		e_.op(OP_I64_MUL);
++	}
++	// lo/hi <- the i64 in L_L0 (memcpy(&mips->lo, &result, 8) in the interpreter).
++	void putLoHi() {
++		e_.get(L_L0); e_.op(OP_I32_WRAP_I64); put(S_LO);
++		e_.get(L_L0); e_.op(OP_I64_CONST); e_.sleb(32); e_.op(OP_I64_SHR_U); e_.op(OP_I32_WRAP_I64); put(S_HI);
++	}
++	void F32Const(float f) {
++		uint32_t u;
++		memcpy(&u, &f, 4);
++		e_.op(OP_F32_CONST);
++		for (int i = 0; i < 4; i++) e_.u8((u >> (8 * i)) & 0xFF);
++	}
++
++	bool Op(const IRInst &inst) {
++		endsWithExit_ = false;
++		switch (inst.op) {
++		case IROp::SetConst: e_.i32c(inst.constant); put(SR(inst.dest)); return true;
++		case IROp::SetConstF: e_.i32c(inst.constant); put(SF(inst.dest)); return true;
++		case IROp::Add: binR(inst, OP_I32_ADD); return true;
++		case IROp::Sub: binR(inst, OP_I32_SUB); return true;
++		case IROp::And: binR(inst, OP_I32_AND); return true;
++		case IROp::Or: binR(inst, OP_I32_OR); return true;
++		case IROp::Xor: binR(inst, OP_I32_XOR); return true;
++		case IROp::Mov: get(SR(inst.src1)); put(SR(inst.dest)); return true;
++		case IROp::AddConst: binRC(inst, OP_I32_ADD); return true;
++		case IROp::SubConst: binRC(inst, OP_I32_SUB); return true;
++		case IROp::AndConst: binRC(inst, OP_I32_AND); return true;
++		case IROp::OrConst: binRC(inst, OP_I32_OR); return true;
++		case IROp::XorConst: binRC(inst, OP_I32_XOR); return true;
++		case IROp::OptAddConst: get(SR(inst.dest)); e_.i32c(inst.constant); e_.op(OP_I32_ADD); put(SR(inst.dest)); return true;
++		case IROp::OptAndConst: get(SR(inst.dest)); e_.i32c(inst.constant); e_.op(OP_I32_AND); put(SR(inst.dest)); return true;
++		case IROp::OptOrConst: get(SR(inst.dest)); e_.i32c(inst.constant); e_.op(OP_I32_OR); put(SR(inst.dest)); return true;
++		case IROp::Neg: e_.i32c(0); get(SR(inst.src1)); e_.op(OP_I32_SUB); put(SR(inst.dest)); return true;
++		case IROp::Not: get(SR(inst.src1)); e_.i32c(0xFFFFFFFF); e_.op(OP_I32_XOR); put(SR(inst.dest)); return true;
++		case IROp::Ext8to32: unR(inst, OP_I32_EXTEND8_S); return true;
++		case IROp::Ext16to32: unR(inst, OP_I32_EXTEND16_S); return true;
++
++		case IROp::Load8: addr(inst); e_.mem(OP_I32_LOAD8_U, 0, base_); put(SR(inst.dest)); return true;
++		case IROp::Load8Ext: addr(inst); e_.mem(OP_I32_LOAD8_S, 0, base_); put(SR(inst.dest)); return true;
++		case IROp::Load16: addr16(inst); e_.mem(OP_I32_LOAD16_U, 0, base_); put(SR(inst.dest)); return true;
++		case IROp::Load16Ext: addr16(inst); e_.mem(OP_I32_LOAD16_S, 0, base_); put(SR(inst.dest)); return true;
++		case IROp::Load32: addr(inst); e_.mem(OP_I32_LOAD, 0, base_); put(SR(inst.dest)); return true;
++		case IROp::LoadFloat: addr(inst); e_.mem(OP_I32_LOAD, 0, base_); put(SF(inst.dest)); return true;
++		case IROp::Load32Linked:
++			if (inst.dest != MIPS_REG_ZERO) { addr(inst); e_.mem(OP_I32_LOAD, 0, base_); put(SR(inst.dest)); }
++			e_.i32c(1); put(S_LLBIT);
++			return true;
++		case IROp::Load32Left:
++		case IROp::Load32Right:
++			// I0 = addr, I1 = shift, I2 = mem
++			get(SR(inst.src1)); if (inst.constant) { e_.i32c(inst.constant); e_.op(OP_I32_ADD); } e_.set(L_I0);
++			e_.get(L_I0); e_.i32c(3); e_.op(OP_I32_AND); e_.i32c(3); e_.op(OP_I32_SHL); e_.set(L_I1);
++			e_.get(L_I0); e_.i32c(MEM_MASK & 0xFFFFFFFC); e_.op(OP_I32_AND); e_.mem(OP_I32_LOAD, 0, base_); e_.set(L_I2);
++			get(SR(inst.dest));
++			if (inst.op == IROp::Load32Left) {
++				// (dest & (0x00ffffff >> shift)) | (mem << (24 - shift))
++				e_.i32c(0x00FFFFFF); e_.get(L_I1); e_.op(OP_I32_SHR_U); e_.op(OP_I32_AND);
++				e_.get(L_I2); e_.i32c(24); e_.get(L_I1); e_.op(OP_I32_SUB); e_.op(OP_I32_SHL);
++			} else {
++				// (dest & (0xffffff00 << (24 - shift))) | (mem >> shift)
++				e_.i32c(0xFFFFFF00); e_.i32c(24); e_.get(L_I1); e_.op(OP_I32_SUB); e_.op(OP_I32_SHL); e_.op(OP_I32_AND);
++				e_.get(L_I2); e_.get(L_I1); e_.op(OP_I32_SHR_U);
++			}
++			e_.op(OP_I32_OR);
++			put(SR(inst.dest));
++			return true;
++
++		case IROp::Store8: storeAddr(inst); get(SR(inst.src3)); e_.mem(OP_I32_STORE8, 0, base_); return true;
++		case IROp::Store16: addr16(inst); e_.set(L_I3); Journal(L_I3); e_.get(L_I3); get(SR(inst.src3)); e_.mem(OP_I32_STORE16, 0, base_); return true;
++		case IROp::Store32: storeAddr(inst); get(SR(inst.src3)); e_.mem(OP_I32_STORE, 0, base_); return true;
++		case IROp::StoreFloat: storeAddr(inst); get(SF(inst.src3)); e_.mem(OP_I32_STORE, 0, base_); return true;
++		case IROp::Store32Left:
++		case IROp::Store32Right:
++			// I0 = addr, I1 = shift, I3 = aligned masked address
++			get(SR(inst.src1)); if (inst.constant) { e_.i32c(inst.constant); e_.op(OP_I32_ADD); } e_.set(L_I0);
++			e_.get(L_I0); e_.i32c(3); e_.op(OP_I32_AND); e_.i32c(3); e_.op(OP_I32_SHL); e_.set(L_I1);
++			e_.get(L_I0); e_.i32c(MEM_MASK & 0xFFFFFFFC); e_.op(OP_I32_AND); e_.set(L_I3);
++			Journal(L_I3);
++			e_.get(L_I3);
++			if (inst.op == IROp::Store32Left) {
++				// (src3 >> (24 - shift)) | (mem & (0xffffff00 << shift))
++				get(SR(inst.src3)); e_.i32c(24); e_.get(L_I1); e_.op(OP_I32_SUB); e_.op(OP_I32_SHR_U);
++				e_.get(L_I3); e_.mem(OP_I32_LOAD, 0, base_); e_.i32c(0xFFFFFF00); e_.get(L_I1); e_.op(OP_I32_SHL); e_.op(OP_I32_AND);
++			} else {
++				// (src3 << shift) | (mem & (0x00ffffff >> (24 - shift)))
++				get(SR(inst.src3)); e_.get(L_I1); e_.op(OP_I32_SHL);
++				e_.get(L_I3); e_.mem(OP_I32_LOAD, 0, base_); e_.i32c(0x00FFFFFF); e_.i32c(24); e_.get(L_I1); e_.op(OP_I32_SUB); e_.op(OP_I32_SHR_U); e_.op(OP_I32_AND);
++			}
++			e_.op(OP_I32_OR);
++			e_.mem(OP_I32_STORE, 0, base_);
++			return true;
++		case IROp::Store32Conditional:
++			if (inst.dest != MIPS_REG_ZERO) Prepare({ SR(inst.dest) });
++			get(S_LLBIT);
++			If();
++			storeAddr(inst); get(SR(inst.src3)); e_.mem(OP_I32_STORE, 0, base_);
++			if (inst.dest != MIPS_REG_ZERO) {
++				e_.i32c(1); put(SR(inst.dest));
++				Else();
++				e_.i32c(0); put(SR(inst.dest));
++			}
++			End();
++			return true;
++
++		case IROp::LoadVec4:
++			// memcpy(&f[dest], mem, 16): four words, all read before any write.
++			addr(inst); e_.set(L_I3);
++			for (uint32_t i = 0; i < 4; i++) { e_.get(L_I3); e_.mem(OP_I32_LOAD, 0, base_ + 4 * i); put(SF(inst.dest + i)); }
++			return true;
++		case IROp::StoreVec4:
++			storeAddr(inst); e_.set(L_I3);
++			for (uint32_t i = 0; i < 4; i++) { e_.get(L_I3); get(SF(inst.dest + i)); e_.mem(OP_I32_STORE, 0, base_ + 4 * i); }
++			return true;
++
++		case IROp::Vec4Init:
++		{
++			static const uint32_t init[7][4] = {
++				{ 0, 0, 0, 0 },
++				{ 0x3F800000, 0x3F800000, 0x3F800000, 0x3F800000 },
++				{ 0xBF800000, 0xBF800000, 0xBF800000, 0xBF800000 },
++				{ 0x3F800000, 0, 0, 0 },
++				{ 0, 0x3F800000, 0, 0 },
++				{ 0, 0, 0x3F800000, 0 },
++				{ 0, 0, 0, 0x3F800000 },
++			};
++			if (inst.src1 >= 7)
++				return false;
++			for (uint32_t i = 0; i < 4; i++) { e_.i32c(init[inst.src1][i]); put(SF(inst.dest + i)); }
++			return true;
++		}
++		case IROp::Vec4Shuffle:
++		{
++			uint32_t src[4];
++			for (uint32_t i = 0; i < 4; i++) src[i] = SF(inst.src1 + ((inst.src2 >> (i * 2)) & 3));
++			copyLanes(src, SF(inst.dest), 4);
++			return true;
++		}
++		case IROp::Vec4Blend:
++		{
++			uint32_t src[4];
++			for (uint32_t i = 0; i < 4; i++) src[i] = ((inst.constant >> i) & 1) ? SF(inst.src2 + i) : SF(inst.src1 + i);
++			copyLanes(src, SF(inst.dest), 4);
++			return true;
++		}
++		case IROp::Vec4Mov:
++		{
++			uint32_t src[4] = { SF(inst.src1), SF(inst.src1 + 1), SF(inst.src1 + 2), SF(inst.src1 + 3) };
++			copyLanes(src, SF(inst.dest), 4);
++			return true;
++		}
++		case IROp::Vec4Add: vec4F(inst, OP_F32_ADD); return true;
++		case IROp::Vec4Sub: vec4F(inst, OP_F32_SUB); return true;
++		case IROp::Vec4Mul: vec4F(inst, OP_F32_MUL); return true;
++		case IROp::Vec4Div: vec4F(inst, OP_F32_DIV); return true;
++		case IROp::Vec4Scale:
++			getF(SF(inst.src2)); e_.set(L_F0);
++			for (uint32_t i = 0; i < 4; i++) { getF(SF(inst.src1 + i)); e_.get(L_F0); e_.op(OP_F32_MUL); putF(SF(inst.dest + i)); }
++			return true;
++		case IROp::Vec4Neg: vec4UnF(inst, OP_F32_NEG); return true;
++		case IROp::Vec4Abs: vec4UnF(inst, OP_F32_ABS); return true;
++		case IROp::Vec2Unpack16To31:
++		case IROp::Vec2Unpack16To32:
++		{
++			bool to31 = inst.op == IROp::Vec2Unpack16To31;
++			get(SF(inst.src1)); e_.i32c(16); e_.op(OP_I32_SHL); if (to31) { e_.i32c(1); e_.op(OP_I32_SHR_U); } e_.set(L_I0);
++			get(SF(inst.src1)); e_.i32c(0xFFFF0000); e_.op(OP_I32_AND); if (to31) { e_.i32c(1); e_.op(OP_I32_SHR_U); } e_.set(L_I1);
++			e_.get(L_I0); put(SF(inst.dest));
++			e_.get(L_I1); put(SF(inst.dest + 1));
++			return true;
++		}
++		case IROp::Vec4Unpack8To32:
++			get(SF(inst.src1)); e_.set(L_I0);
++			e_.get(L_I0); e_.i32c(24); e_.op(OP_I32_SHL); put(SF(inst.dest));
++			e_.get(L_I0); e_.i32c(16); e_.op(OP_I32_SHL); e_.i32c(0xFF000000); e_.op(OP_I32_AND); put(SF(inst.dest + 1));
++			e_.get(L_I0); e_.i32c(8); e_.op(OP_I32_SHL); e_.i32c(0xFF000000); e_.op(OP_I32_AND); put(SF(inst.dest + 2));
++			e_.get(L_I0); e_.i32c(0xFF000000); e_.op(OP_I32_AND); put(SF(inst.dest + 3));
++			return true;
++		case IROp::Vec2Pack32To16:
++			get(SF(inst.src1)); e_.i32c(16); e_.op(OP_I32_SHR_U);
++			get(SF(inst.src1 + 1)); e_.i32c(0xFFFF0000); e_.op(OP_I32_AND);
++			e_.op(OP_I32_OR); put(SF(inst.dest));
++			return true;
++		case IROp::Vec2Pack31To16:
++			clampedLane(SF(inst.src1)); e_.i32c(15); e_.op(OP_I32_SHR_U); e_.i32c(0xFFFF); e_.op(OP_I32_AND);
++			clampedLane(SF(inst.src1 + 1)); e_.i32c(1); e_.op(OP_I32_SHL); e_.i32c(0xFFFF0000); e_.op(OP_I32_AND);
++			e_.op(OP_I32_OR); put(SF(inst.dest));
++			return true;
++		case IROp::Vec4Pack32To8:
++			get(SF(inst.src1)); e_.i32c(24); e_.op(OP_I32_SHR_U);
++			get(SF(inst.src1 + 1)); e_.i32c(16); e_.op(OP_I32_SHR_U); e_.i32c(0xFF00); e_.op(OP_I32_AND); e_.op(OP_I32_OR);
++			get(SF(inst.src1 + 2)); e_.i32c(8); e_.op(OP_I32_SHR_U); e_.i32c(0xFF0000); e_.op(OP_I32_AND); e_.op(OP_I32_OR);
++			get(SF(inst.src1 + 3)); e_.i32c(0xFF000000); e_.op(OP_I32_AND); e_.op(OP_I32_OR);
++			put(SF(inst.dest));
++			return true;
++		case IROp::Vec4Pack31To8:
++			clampedLane(SF(inst.src1)); e_.i32c(23); e_.op(OP_I32_SHR_U); e_.i32c(0xFF); e_.op(OP_I32_AND);
++			clampedLane(SF(inst.src1 + 1)); e_.i32c(15); e_.op(OP_I32_SHR_U); e_.i32c(0xFF00); e_.op(OP_I32_AND); e_.op(OP_I32_OR);
++			clampedLane(SF(inst.src1 + 2)); e_.i32c(7); e_.op(OP_I32_SHR_U); e_.i32c(0xFF0000); e_.op(OP_I32_AND); e_.op(OP_I32_OR);
++			clampedLane(SF(inst.src1 + 3)); e_.i32c(1); e_.op(OP_I32_SHL); e_.i32c(0xFF000000); e_.op(OP_I32_AND); e_.op(OP_I32_OR);
++			put(SF(inst.dest));
++			return true;
++		case IROp::FCmpVfpuBit:
++		{
++			const int vop = inst.dest & 0xF;
++			const uint32_t bit = inst.dest >> 4;
++			const uint32_t cc = SV(VFPU_CTRL_CC);
++			Prepare({ cc });
++			get(SF(inst.src1)); e_.set(L_I0);
++			switch (vop) {
++			case VC_EQ: getF(SF(inst.src1)); getF(SF(inst.src2)); e_.op(OP_F32_EQ); break;
++			case VC_NE: getF(SF(inst.src1)); getF(SF(inst.src2)); e_.op(OP_F32_NE); break;
++			case VC_LT: getF(SF(inst.src1)); getF(SF(inst.src2)); e_.op(OP_F32_LT); break;
++			case VC_LE: getF(SF(inst.src1)); getF(SF(inst.src2)); e_.op(OP_F32_LE); break;
++			case VC_GT: getF(SF(inst.src1)); getF(SF(inst.src2)); e_.op(OP_F32_GT); break;
++			case VC_GE: getF(SF(inst.src1)); getF(SF(inst.src2)); e_.op(OP_F32_GE); break;
++			case VC_EZ: getF(SF(inst.src1)); F32Const(0.0f); e_.op(OP_F32_EQ); break;
++			case VC_NZ: getF(SF(inst.src1)); F32Const(0.0f); e_.op(OP_F32_NE); break;
++			case VC_EN: isNanBits(L_I0); break;
++			case VC_NN: isNanBits(L_I0); e_.op(OP_I32_EQZ); break;
++			case VC_EI: isInfBits(L_I0); break;
++			case VC_NI: isInfBits(L_I0); e_.op(OP_I32_EQZ); break;
++			case VC_ES: isNanOrInfBits(L_I0); break;
++			case VC_NS: isNanOrInfBits(L_I0); e_.op(OP_I32_EQZ); break;
++			case VC_TR: e_.i32c(1); break;
++			default: e_.i32c(0); break;
++			}
++			// cc = result ? cc | bit : cc & ~bit
++			e_.set(L_I1);
++			get(cc); e_.i32c(1u << bit); e_.op(OP_I32_OR);
++			get(cc); e_.i32c(~(1u << bit)); e_.op(OP_I32_AND);
++			e_.get(L_I1); e_.op(OP_SELECT);
++			put(cc);
++			return true;
++		}
++		case IROp::FCmpVfpuAggregate:
++		{
++			const uint32_t mask = inst.dest;
++			const uint32_t cc = SV(VFPU_CTRL_CC);
++			get(cc); e_.set(L_I0);
++			e_.get(L_I0); e_.i32c(~0x30u); e_.op(OP_I32_AND);
++			e_.i32c(0x10); e_.i32c(0); e_.get(L_I0); e_.i32c(mask); e_.op(OP_I32_AND); e_.op(OP_SELECT); e_.op(OP_I32_OR);
++			e_.i32c(0x20); e_.i32c(0); e_.get(L_I0); e_.i32c(mask); e_.op(OP_I32_AND); e_.i32c(mask); e_.op(OP_I32_EQ); e_.op(OP_SELECT); e_.op(OP_I32_OR);
++			put(cc);
++			return true;
++		}
++		case IROp::FCmovVfpuCC:
++			// dest = cond ? src1 : dest
++			get(SF(inst.src1));
++			get(SF(inst.dest));
++			get(SV(VFPU_CTRL_CC)); e_.i32c(inst.src2 & 0xF); e_.op(OP_I32_SHR_U); e_.i32c(1); e_.op(OP_I32_AND);
++			e_.i32c((uint32_t)inst.src2 >> 7); e_.op(OP_I32_EQ);
++			e_.op(OP_SELECT);
++			put(SF(inst.dest));
++			return true;
++
++		case IROp::ShlImm: shiftImm(inst, OP_I32_SHL); return true;
++		case IROp::ShrImm: shiftImm(inst, OP_I32_SHR_U); return true;
++		case IROp::SarImm: shiftImm(inst, OP_I32_SHR_S); return true;
++		case IROp::RorImm: shiftImm(inst, OP_I32_ROTR); return true;
++		case IROp::Shl: shiftReg(inst, OP_I32_SHL); return true;
++		case IROp::Shr: shiftReg(inst, OP_I32_SHR_U); return true;
++		case IROp::Sar: shiftReg(inst, OP_I32_SHR_S); return true;
++		case IROp::Ror: shiftReg(inst, OP_I32_ROTR); return true;
++		case IROp::Clz: unR(inst, OP_I32_CLZ); return true;
++
++		case IROp::Slt: binR(inst, OP_I32_LT_S); return true;
++		case IROp::SltU: binR(inst, OP_I32_LT_U); return true;
++		case IROp::SltConst: binRC(inst, OP_I32_LT_S); return true;
++		case IROp::SltUConst: binRC(inst, OP_I32_LT_U); return true;
++		case IROp::MovZ:
++		case IROp::MovNZ:
++			// dest = (src1 == 0) ? src2 : dest  (MovZ), != 0 for MovNZ
++			get(SR(inst.src2));
++			get(SR(inst.dest));
++			get(SR(inst.src1));
++			if (inst.op == IROp::MovZ) e_.op(OP_I32_EQZ);
++			e_.op(OP_SELECT);
++			put(SR(inst.dest));
++			return true;
++		case IROp::Max:
++		case IROp::Min:
++			get(SR(inst.src1)); get(SR(inst.src2));
++			get(SR(inst.src1)); get(SR(inst.src2)); e_.op(inst.op == IROp::Max ? OP_I32_GT_S : OP_I32_LT_S);
++			e_.op(OP_SELECT);
++			put(SR(inst.dest));
++			return true;
++
++		case IROp::MtLo: get(SR(inst.src1)); put(S_LO); return true;
++		case IROp::MtHi: get(SR(inst.src1)); put(S_HI); return true;
++		case IROp::MfLo: get(S_LO); put(SR(inst.dest)); return true;
++		case IROp::MfHi: get(S_HI); put(SR(inst.dest)); return true;
++		case IROp::Mult:
++		case IROp::MultU:
++			product64(inst, inst.op == IROp::Mult); e_.set(L_L0);
++			putLoHi();
++			return true;
++		case IROp::Madd:
++		case IROp::MaddU:
++		case IROp::Msub:
++		case IROp::MsubU:
++		{
++			bool isSigned = inst.op == IROp::Madd || inst.op == IROp::Msub;
++			bool isSub = inst.op == IROp::Msub || inst.op == IROp::MsubU;
++			// ((u64)hi << 32 | lo) +/- product
++			get(S_LO); e_.op(OP_I64_EXTEND_I32_U);
++			get(S_HI); e_.op(OP_I64_EXTEND_I32_U); e_.op(OP_I64_CONST); e_.sleb(32); e_.op(OP_I64_SHL);
++			e_.op(OP_I64_OR);
++			product64(inst, isSigned);
++			e_.op(isSub ? OP_I64_SUB : OP_I64_ADD);
++			e_.set(L_L0);
++			putLoHi();
++			return true;
++		}
++		case IROp::Div:
++			// I0 = numerator, I1 = denominator
++			Prepare({ S_LO, S_HI });
++			get(SR(inst.src1)); e_.set(L_I0);
++			get(SR(inst.src2)); e_.set(L_I1);
++			e_.get(L_I0); e_.i32c(0x80000000); e_.op(OP_I32_EQ); e_.get(L_I1); e_.i32c(0xFFFFFFFF); e_.op(OP_I32_EQ); e_.op(OP_I32_AND);
++			If();
++				e_.i32c(0x80000000); put(S_LO);
++				e_.i32c(0); put(S_HI);
++			Else();
++				e_.get(L_I1);
++				If();
++					e_.get(L_I0); e_.get(L_I1); e_.op(OP_I32_DIV_S); put(S_LO);
++					e_.get(L_I0); e_.get(L_I1); e_.op(OP_I32_REM_S); put(S_HI);
++				Else();
++					e_.i32c(1); e_.i32c(0xFFFFFFFF); e_.get(L_I0); e_.i32c(0); e_.op(OP_I32_LT_S); e_.op(OP_SELECT); put(S_LO);
++					e_.get(L_I0); put(S_HI);
++				End();
++			End();
++			return true;
++		case IROp::DivU:
++			Prepare({ S_LO, S_HI });
++			get(SR(inst.src1)); e_.set(L_I0);
++			get(SR(inst.src2)); e_.set(L_I1);
++			e_.get(L_I1);
++			If();
++				e_.get(L_I0); e_.get(L_I1); e_.op(OP_I32_DIV_U); put(S_LO);
++				e_.get(L_I0); e_.get(L_I1); e_.op(OP_I32_REM_U); put(S_HI);
++			Else();
++				e_.i32c(0xFFFF); e_.i32c(0xFFFFFFFF); e_.get(L_I0); e_.i32c(0xFFFF); e_.op(OP_I32_LE_U); e_.op(OP_SELECT); put(S_LO);
++				e_.get(L_I0); put(S_HI);
++			End();
++			return true;
++		case IROp::BSwap16:
++			get(SR(inst.src1)); e_.set(L_I0);
++			e_.get(L_I0); e_.i32c(0xFF00FF00); e_.op(OP_I32_AND); e_.i32c(8); e_.op(OP_I32_SHR_U);
++			e_.get(L_I0); e_.i32c(0x00FF00FF); e_.op(OP_I32_AND); e_.i32c(8); e_.op(OP_I32_SHL);
++			e_.op(OP_I32_OR); put(SR(inst.dest));
++			return true;
++		case IROp::BSwap32:
++			get(SR(inst.src1)); e_.set(L_I0);
++			e_.get(L_I0); e_.i32c(24); e_.op(OP_I32_SHR_U);
++			e_.get(L_I0); e_.i32c(8); e_.op(OP_I32_SHR_U); e_.i32c(0xFF00); e_.op(OP_I32_AND); e_.op(OP_I32_OR);
++			e_.get(L_I0); e_.i32c(8); e_.op(OP_I32_SHL); e_.i32c(0xFF0000); e_.op(OP_I32_AND); e_.op(OP_I32_OR);
++			e_.get(L_I0); e_.i32c(24); e_.op(OP_I32_SHL); e_.op(OP_I32_OR);
++			put(SR(inst.dest));
++			return true;
++
++		case IROp::FAdd: binF(inst, OP_F32_ADD); return true;
++		case IROp::FSub: binF(inst, OP_F32_SUB); return true;
++		case IROp::FDiv: binF(inst, OP_F32_DIV); return true;
++		case IROp::FMul:
++			// (b == 0 && isinf(a)) || (a == 0 && isinf(b)) ? 0x7fc00000 : a * b
++			get(SF(inst.src1)); e_.set(L_I0);
++			get(SF(inst.src2)); e_.set(L_I1);
++			e_.i32c(0x7fc00000);
++			e_.get(L_I0); e_.op(OP_F32_REINTERPRET_I32); e_.get(L_I1); e_.op(OP_F32_REINTERPRET_I32); e_.op(OP_F32_MUL); e_.op(OP_I32_REINTERPRET_F32);
++			e_.get(L_I1); e_.op(OP_F32_REINTERPRET_I32); F32Const(0.0f); e_.op(OP_F32_EQ); isInfBits(L_I0); e_.op(OP_I32_AND);
++			e_.get(L_I0); e_.op(OP_F32_REINTERPRET_I32); F32Const(0.0f); e_.op(OP_F32_EQ); isInfBits(L_I1); e_.op(OP_I32_AND);
++			e_.op(OP_I32_OR);
++			e_.op(OP_SELECT);
++			put(SF(inst.dest));
++			return true;
++		case IROp::FMov: get(SF(inst.src1)); put(SF(inst.dest)); return true;
++		case IROp::FAbs: unF(inst, OP_F32_ABS); return true;
++		case IROp::FSqrt:
++			get(SF(inst.src1)); e_.set(L_I0);
++			e_.i32c(0x7FC00000);
++			e_.get(L_I0); e_.op(OP_F32_REINTERPRET_I32); e_.op(OP_F32_SQRT); e_.op(OP_I32_REINTERPRET_F32);
++			e_.get(L_I0); e_.op(OP_F32_REINTERPRET_I32); F32Const(0.0f); e_.op(OP_F32_LT);
++			e_.op(OP_SELECT);
++			put(SF(inst.dest));
++			return true;
++		case IROp::FNeg: unF(inst, OP_F32_NEG); return true;
++		case IROp::FSign:
++			get(SF(inst.src1)); e_.set(L_I0);
++			// (val & 0x7F800000) == 0 ? 0 : (val >> 31 ? -1 : 1)
++			e_.i32c(0xBF800000); e_.i32c(0x3F800000); e_.get(L_I0); e_.i32c(31); e_.op(OP_I32_SHR_U); e_.op(OP_SELECT);
++			e_.i32c(0);
++			e_.get(L_I0); e_.i32c(0x7F800000); e_.op(OP_I32_AND);
++			e_.op(OP_SELECT);
++			put(SF(inst.dest));
++			return true;
++		case IROp::FpCondFromReg: get(SR(inst.src1)); put(S_FPCOND); return true;
++		case IROp::FpCondToReg: get(S_FPCOND); put(SR(inst.dest)); return true;
++		case IROp::FpCtrlFromReg:
++			get(SR(inst.src1)); e_.i32c(0x0181FFFF); e_.op(OP_I32_AND); put(S_FCR31);
++			get(S_FCR31); e_.i32c(23); e_.op(OP_I32_SHR_U); e_.i32c(1); e_.op(OP_I32_AND); put(S_FPCOND);
++			return true;
++		case IROp::FpCtrlToReg:
++			get(S_FCR31); e_.i32c(~(1u << 23)); e_.op(OP_I32_AND);
++			get(S_FPCOND); e_.i32c(1); e_.op(OP_I32_AND); e_.i32c(23); e_.op(OP_I32_SHL);
++			e_.op(OP_I32_OR); put(S_FCR31);
++			get(S_FCR31); put(SR(inst.dest));
++			return true;
++		case IROp::VfpuCtrlToReg: get(SV(inst.src1)); put(SR(inst.dest)); return true;
++		case IROp::SetCtrlVFPU: e_.i32c(inst.constant); put(SV(inst.dest)); return true;
++		case IROp::SetCtrlVFPUReg: get(SR(inst.src1)); put(SV(inst.dest)); return true;
++		case IROp::SetCtrlVFPUFReg: get(SF(inst.src1)); put(SV(inst.dest)); return true;
++		case IROp::FCmp:
++			switch (inst.dest) {
++			case IRFpCompareMode::False: e_.i32c(0); break;
++			case IRFpCompareMode::EitherUnordered:
++				// !(a > b || a < b || a == b)
++				getF(SF(inst.src1)); getF(SF(inst.src2)); e_.op(OP_F32_GT);
++				getF(SF(inst.src1)); getF(SF(inst.src2)); e_.op(OP_F32_LT); e_.op(OP_I32_OR);
++				getF(SF(inst.src1)); getF(SF(inst.src2)); e_.op(OP_F32_EQ); e_.op(OP_I32_OR);
++				e_.op(OP_I32_EQZ);
++				break;
++			case IRFpCompareMode::EqualOrdered: getF(SF(inst.src1)); getF(SF(inst.src2)); e_.op(OP_F32_EQ); break;
++			case IRFpCompareMode::EqualUnordered:
++				get(SF(inst.src1)); e_.set(L_I0);
++				get(SF(inst.src2)); e_.set(L_I1);
++				getF(SF(inst.src1)); getF(SF(inst.src2)); e_.op(OP_F32_EQ);
++				isNanBits(L_I0); e_.op(OP_I32_OR);
++				isNanBits(L_I1); e_.op(OP_I32_OR);
++				break;
++			case IRFpCompareMode::LessEqualOrdered: getF(SF(inst.src1)); getF(SF(inst.src2)); e_.op(OP_F32_LE); break;
++			case IRFpCompareMode::LessEqualUnordered: getF(SF(inst.src1)); getF(SF(inst.src2)); e_.op(OP_F32_GT); e_.op(OP_I32_EQZ); break;
++			case IRFpCompareMode::LessOrdered: getF(SF(inst.src1)); getF(SF(inst.src2)); e_.op(OP_F32_LT); break;
++			case IRFpCompareMode::LessUnordered: getF(SF(inst.src1)); getF(SF(inst.src2)); e_.op(OP_F32_GE); e_.op(OP_I32_EQZ); break;
++			default: return false;
++			}
++			put(S_FPCOND);
++			return true;
++		case IROp::FCvtSW: get(SF(inst.src1)); e_.op(OP_F32_CONVERT_I32_S); putF(SF(inst.dest)); return true;
++		case IROp::FCvtScaledSW:
++			get(SF(inst.src1)); e_.op(OP_F32_CONVERT_I32_S);
++			F32Const(1.0f / (1UL << (inst.src2 & 0x1F))); e_.op(OP_F32_MUL); putF(SF(inst.dest));
++			return true;
++		case IROp::FMovFromGPR: get(SR(inst.src1)); put(SF(inst.dest)); return true;
++		case IROp::OptFCvtSWFromGPR: get(SR(inst.src1)); e_.op(OP_F32_CONVERT_I32_S); putF(SF(inst.dest)); return true;
++		case IROp::FMovToGPR: get(SF(inst.src1)); put(SR(inst.dest)); return true;
++		case IROp::OptFMovToGPRShr8: get(SF(inst.src1)); e_.i32c(8); e_.op(OP_I32_SHR_U); put(SR(inst.dest)); return true;
++
++		case IROp::ExitToConst: exitTo(inst.constant); endsWithExit_ = true; return true;
++		case IROp::ExitToReg: get(SR(inst.src1)); exitToStack(); endsWithExit_ = true; return true;
++		case IROp::ExitToPC: get(S_PC); exitToStack(); endsWithExit_ = true; return true;
++		case IROp::OptExitToConstIfEqElse: exitIf(inst, OP_I32_EQ, false); return true;
++		case IROp::OptExitToConstIfNeqElse: exitIf(inst, OP_I32_NE, false); return true;
++		case IROp::OptExitToConstIfGtZElse: exitIf(inst, OP_I32_GT_S, true); return true;
++		case IROp::OptExitToConstIfGeZElse: exitIf(inst, OP_I32_GE_S, true); return true;
++		case IROp::OptExitToConstIfLtZElse: exitIf(inst, OP_I32_LT_S, true); return true;
++		case IROp::OptExitToConstIfLeZElse: exitIf(inst, OP_I32_LE_S, true); return true;
++		case IROp::ExitToConstIfEq: exitIf(inst, OP_I32_EQ, false); return true;
++		case IROp::ExitToConstIfNeq: exitIf(inst, OP_I32_NE, false); return true;
++		case IROp::ExitToConstIfGtZ: exitIf(inst, OP_I32_GT_S, true); return true;
++		case IROp::ExitToConstIfGeZ: exitIf(inst, OP_I32_GE_S, true); return true;
++		case IROp::ExitToConstIfLtZ: exitIf(inst, OP_I32_LT_S, true); return true;
++		case IROp::ExitToConstIfLeZ: exitIf(inst, OP_I32_LE_S, true); return true;
++		case IROp::Downcount: get(S_DOWNCOUNT); e_.i32c(inst.constant); e_.op(OP_I32_SUB); put(S_DOWNCOUNT); return true;
++		case IROp::SetPC: get(SR(inst.src1)); put(S_PC); pcSet_ = true; return true;
++		case IROp::SetPCConst: e_.i32c(inst.constant); put(S_PC); pcSet_ = true; return true;
++		case IROp::UpdateRoundingMode: return true;
++		case IROp::Nop: return true;
++		// fesetround does nothing in wasm, and there's no flush-to-zero: these only cost time.
++		case IROp::ApplyRoundingMode: case IROp::RestoreRoundingMode: return true;
++		case IROp::FSat0_1: clampF(inst, 0x00000000, 0.0f); return true;
++		case IROp::FSatMinus1_1: clampF(inst, 0xBF800000, -1.0f); return true;
++		// SaturatedFloatToInt(roundf(x)): trunc_sat already saturates, only NaN differs (0x7FFFFFFF, not 0).
++		// FlushForConversion does nothing outside ARM.
++		case IROp::FTrunc: roundToInt(inst, 0x8F); return true;
++		case IROp::FRound: roundToInt(inst, 0x90); return true;
++		case IROp::FCeil: roundToInt(inst, 0x8D); return true;
++		case IROp::FFloor: roundToInt(inst, 0x8E); return true;
++		// Pure C functions of one float: the register cache stays.
++		case IROp::FSin: callF1(inst, &vfpu_sin); return true;
++		case IROp::FCos: callF1(inst, &vfpu_cos); return true;
++		case IROp::FRSqrt: callF1(inst, &vfpu_rsqrt); return true;
++		case IROp::FRecip: callF1(inst, &vfpu_rcp); return true;
++		case IROp::FAsin: callF1(inst, &vfpu_asin); return true;
++		case IROp::FMin: minMax(inst.dest, inst.src1, inst.src2, 1, false); return true;
++		case IROp::FMax: minMax(inst.dest, inst.src1, inst.src2, 1, true); return true;
++		case IROp::Vec4Min: minMax(inst.dest, inst.src1, inst.src2, 4, false); return true;
++		case IROp::Vec4Max: minMax(inst.dest, inst.src1, inst.src2, 4, true); return true;
++		case IROp::Vec4VfpuDot:
++			// The arguments are read from MIPSState, so it only needs to be current. The cache stays.
++			Flush();
++			e_.get(L_MIPS); e_.i32c(SF(inst.src1) * 4); e_.op(OP_I32_ADD);
++			e_.get(L_MIPS); e_.i32c(SF(inst.src2) * 4); e_.op(OP_I32_ADD);
++			e_.i32c((uint32_t)(uintptr_t)&vfpu_dot);
++			e_.op(OP_CALL_INDIRECT); e_.uleb(TYPE_DOT); e_.uleb(0);
++			putF(SF(inst.dest));
++			return true;
++		case IROp::Vec4CmpVfpu:
++		{
++			uint8_t cmp;
++			switch (inst.dest) {
++			case VC_EQ: cmp = OP_F32_EQ; break;
++			case VC_NE: cmp = OP_F32_NE; break;
++			case VC_LT: cmp = OP_F32_LT; break;
++			case VC_LE: cmp = OP_F32_LE; break;
++			case VC_GT: cmp = OP_F32_GT; break;
++			default: cmp = OP_F32_GE; break;
++			}
++			for (uint32_t i = 0; i < 4; i++) {
++				getF(SF(inst.src1 + i)); getF(SF(inst.src2 + i)); e_.op(cmp);
++				if (i) { e_.i32c(i); e_.op(OP_I32_SHL); e_.op(OP_I32_OR); }
++			}
++			e_.set(L_I0);
++			// Bit 4: any lane. Bit 5: all of them.
++			get(SV(VFPU_CTRL_CC)); e_.i32c(~0x3Fu); e_.op(OP_I32_AND);
++			e_.get(L_I0); e_.op(OP_I32_OR);
++			e_.get(L_I0); e_.i32c(0); e_.op(OP_I32_NE); e_.i32c(4); e_.op(OP_I32_SHL); e_.op(OP_I32_OR);
++			e_.get(L_I0); e_.i32c(0xF); e_.op(OP_I32_EQ); e_.i32c(5); e_.op(OP_I32_SHL); e_.op(OP_I32_OR);
++			put(SV(VFPU_CTRL_CC));
++			return true;
++		}
++		case IROp::Vec4VfpuMultiDot:
++			Flush();
++			for (uint32_t i = 0; i < 4; i++) Forget(SF(inst.dest + i));
++			e_.get(L_MIPS); e_.i32c(SF(inst.dest) * 4); e_.op(OP_I32_ADD);
++			e_.get(L_MIPS); e_.i32c(SF(inst.src1) * 4); e_.op(OP_I32_ADD);
++			e_.get(L_MIPS); e_.i32c(SF(inst.src2) * 4); e_.op(OP_I32_ADD);
++			e_.i32c(IRMULTIDOT_TERMS(inst.constant));
++			e_.i32c((inst.constant & IRMULTIDOT_TRANSPOSED) != 0 ? 1 : 0);
++			e_.i32c((uint32_t)(uintptr_t)&vfpu_multi_dot);
++			e_.op(OP_CALL_INDIRECT); e_.uleb(TYPE_MULTI_DOT); e_.uleb(0);
++			for (uint32_t i = 0; i < 4; i++) {
++				if (IRMULTIDOT_SKIP(inst.constant) & (1 << i)) {
++					F32Const(0.0f); putF(SF(inst.dest + i));
++				}
++			}
++			return true;
++
++		default:
++			return false;
++		}
++	}
++};
++
++void WriteSection(Emitter &out, uint8_t id, const Emitter &content) {
++	out.u8(id);
++	out.uleb((uint32_t)content.b.size());
++	out.bytes(content.b);
++}
++
++}  // namespace
++
++int IRWasmJit::regionBlocks = 12;
++int IRWasmJit::regionOps = 300;
++
++// The hot blocks reachable from the one at offset by fixed exits, nearest first up to the limits, in reverse postorder.
++static void BuildRegion(std::vector<RegionBlock> &region, JitBlockTable &blocks, const Memory::AddressSpace &space, const IRInst *arena, const int32_t *entries, u32 offset) {
++	std::vector<RegionBlock> found;
++	std::unordered_map<u32, int> byAddr;
++	std::vector<std::vector<int>> next;
++	int ops = 0;
++	auto add = [&](u32 off) -> bool {
++		const JitBlock *block = blocks.GetBlock(blocks.FindByEntry((int)off));
++		if (!block || !block->IsValid())
++			return false;
++		const int size = (int)block->GetNumIRInstructions();
++		const u32 addr = block->GetOriginalStart();
++		if (!found.empty() && ((int)found.size() >= IRWasmJit::regionBlocks || ops + size > IRWasmJit::regionOps))
++			return false;
++		ops += size;
++		byAddr[addr] = (int)found.size();
++		found.push_back({ off, off + (u32)size, addr });
++		return true;
++	};
++	region.clear();
++	if (!add(offset))
++		return;
++	for (size_t b = 0; b < found.size(); b++) {
++		next.emplace_back();
++		for (u32 k = found[b].offset; k < found[b].end; k++) {
++			if (!IsConstExit(arena[k].op) || !space.IsValid4AlignedAddress(arena[k].constant))
++				continue;
++			const u32 target = arena[k].constant;
++			auto it = byAddr.find(target);
++			if (it == byAddr.end()) {
++				const u32 off = *space.GetBlockShadowEntry(target);
++				if (off <= Memory::BLOCK_SHADOW_HOOK_NO_JIT || off >= IRWasmJit::ENTRIES)
++					continue;
++				const int32_t heat = entries[off];
++				if (heat <= 0 && heat > -IRWasmJit::threshold / 4)
++					continue;
++				if (!add(off))
++					continue;
++				it = byAddr.find(target);
++				if (it == byAddr.end())
++					continue;
++			}
++			next[b].push_back(it->second);
++		}
++	}
++	std::vector<int> order, state(found.size(), 0);
++	std::function<void(int)> visit = [&](int b) {
++		state[b] = 1;
++		// The last exit is the fall-through: visited first, so it ends up right after what comes out of the others.
++		for (size_t k = next[b].size(); k-- > 0;) {
++			if (!state[next[b][k]])
++				visit(next[b][k]);
++		}
++		order.push_back(b);
++	};
++	visit(0);
++	for (size_t k = order.size(); k-- > 0;)
++		region.push_back(found[order[k]]);
++}
++
++void IRWasmJit::ClearEntries() {
++	inside_.clear();
++	if (entries_)
++		memset(entries_, 0, entriesUsed_ * sizeof(int32_t));
++	entriesUsed_ = 0;
++}
++
++// Table slots left by destroyed JITs, for the next one on the same thread: a function table can't shrink.
++// The emulation thread is paused or gone when a JIT is destroyed, so nothing else touches these then.
++static std::vector<int> g_spareSlots;
++static int g_spareToken = 0;
++
++IRWasmJit::~IRWasmJit() {
++	free(entries_);
++	if (token_ == 0)
++		return;  // Never ran.
++	if (token_ != g_spareToken) {
++		g_spareToken = token_;
++		g_spareSlots.clear();
++	}
++	g_spareSlots.insert(g_spareSlots.end(), usedSlots_.begin(), usedSlots_.end());
++	g_spareSlots.insert(g_spareSlots.end(), freeSlots_.begin(), freeSlots_.end());
++}
++
++void IRWasmJit::Reset() {
++	ClearEntries();
++	pending_.clear();
++	for (int slot : usedSlots_)
++		freeSlots_.push_back(slot);
++	usedSlots_.clear();
++	stats[7] = 0;
++}
++
++void IRWasmJit::BeginSlice(JitBlockTable &blocks, const IRInst *arena, size_t arenaSize, MIPSState *mips) {
++	if (!entries_)
++		entries_ = (int32_t *)calloc(ENTRIES, sizeof(int32_t));
++	sliceMode_ = mode;
++	if (sliceMode_ != lastMode_) {
++		// Switching modes (or the first slice): start from a clean slate.
++		lastMode_ = sliceMode_;
++		Reset();
++	}
++	if (sliceMode_ == 0)
++		return;
++	int token = irwasm_token();
++	if (token != token_) {
++		// New thread/worker: its function table doesn't have our slots.
++		token_ = token;
++		ClearEntries();
++		pending_.clear();
++		usedSlots_.clear();
++		freeSlots_.clear();
++		if (token == g_spareToken)
++			freeSlots_.swap(g_spareSlots);
++		pure_.clear();
++	}
++	if (arenaSize > entriesUsed_)
++		entriesUsed_ = arenaSize;
++	slicesSinceFlush_++;
++	if (pending_.size() >= 64 || (!pending_.empty() && slicesSinceFlush_ > 100))
++		Flush(blocks, arena, mips);
++}
++
++void IRWasmJit::Flush(JitBlockTable &blocks, const IRInst *arena, MIPSState *mips) {
++	slicesSinceFlush_ = 0;
++	const Memory::AddressSpace &space = *mips->space;
++	const uint32_t memBase = (uint32_t)(uintptr_t)space.base;
++	const uint32_t interpIdx = (uint32_t)(uintptr_t)&IRInterpret;
++	const uint32_t mipsAddr = (uint32_t)(uintptr_t)mips;
++	const uint32_t journal = sliceMode_ == 2 ? (uint32_t)(uintptr_t)g_journal : 0;
++
++	// Blocks of this batch, [offset, end) in the arena. Each function starts at the block's first op (its Downcount).
++	struct Item { u32 offset; std::vector<RegionBlock> region; int slot; uint8_t pure; };
++	std::vector<Item> items;
++	for (u32 offset : pending_) {
++		// Already part of a region: it only gets a function of its own if it keeps being entered from outside.
++		if (inside_.erase(offset)) {
++			entries_[offset] = 0;
++			continue;
++		}
++		Item item{ offset, {}, 0, 0 };
++		BuildRegion(item.region, blocks, space, arena, entries_, offset);
++		if (item.region.empty())
++			continue;
++		for (size_t b = 1; b < item.region.size(); b++) {
++			if (entries_[item.region[b].offset] <= 0)
++				inside_.insert(item.region[b].offset);
++		}
++		items.push_back(std::move(item));
++	}
++	pending_.clear();
++
++	// Pass 1: which blocks compile at all (links may only point at functions that will exist).
++	std::vector<Item> ok;
++	int savedStats[8];
++	memcpy(savedStats, stats, sizeof(stats));
++	for (Item &it : items) {
++		Emitter fn;
++		BlockCompiler bc(fn, space, memBase, interpIdx, journal, 0, mipsAddr);
++		bool isPure = false;
++		if (bc.Compile(arena, it.region, &isPure)) {
++			ok.push_back(it);
++			continue;
++		}
++		// A block of it has an op nothing here can express: alone, then.
++		it.region.resize(1);
++		Emitter fn1;
++		BlockCompiler bc1(fn1, space, memBase, interpIdx, journal, 0, mipsAddr);
++		if (bc1.Compile(arena, it.region, &isPure))
++			ok.push_back(it);
++	}
++	memcpy(stats, savedStats, sizeof(stats));  // counted in pass 2
++	if (ok.empty())
++		return;
++	const uint32_t n = (uint32_t)ok.size();
++
++	// Table slots up front.
++	uint32_t fresh = 0;
++	for (Item &it : ok) {
++		if (!freeSlots_.empty()) {
++			it.slot = freeSlots_.back();
++			freeSlots_.pop_back();
++		} else {
++			fresh++;
++		}
++	}
++	if (fresh) {
++		int base = irwasm_reserve((int)fresh);
++		if (base <= 0) {
++			stats[2]++;
++			for (Item &it : ok)
++				if (it.slot) freeSlots_.push_back(it.slot);
++			return;
++		}
++		for (Item &it : ok)
++			if (!it.slot) it.slot = base++;
++	}
++	// Chaining only in normal mode: verify mode checks one block at a time.
++	const uint32_t chainEntries = sliceMode_ == 1 ? (uint32_t)(uintptr_t)entries_ : 0;
++
++	// Pass 2: the real code.
++	Emitter code;
++	for (Item &it : ok) {
++		Emitter fn;
++		BlockCompiler bc(fn, space, memBase, interpIdx, journal, chainEntries, mipsAddr);
++		bool isPure = false;
++		bc.Compile(arena, it.region, &isPure);
++		regionTotal += (int)it.region.size();
++		it.pure = isPure ? 1 : 0;
++		code.bytes(fn.b);
++	}
++
++	Emitter mod;
++	const uint8_t header[] = { 0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00 };
++	mod.b.assign(header, header + sizeof(header));
++	{
++		Emitter s;  // See TYPE_BLOCK and the others.
++		s.uleb(7);
++		s.u8(0x60); s.uleb(2); s.u8(T_I32); s.u8(T_I32); s.uleb(1); s.u8(T_I32);
++		s.u8(0x60); s.uleb(3); s.u8(T_I32); s.u8(T_I32); s.u8(T_I32); s.uleb(1); s.u8(T_I32);
++		s.u8(0x60); s.uleb(2); s.u8(T_I32); s.u8(T_I32); s.uleb(0);
++		s.u8(0x60); s.uleb(1); s.u8(T_I32); s.uleb(1); s.u8(T_I32);
++		s.u8(0x60); s.uleb(2); s.u8(T_I32); s.u8(T_I32); s.uleb(1); s.u8(T_F32);
++		s.u8(0x60); s.uleb(5); s.u8(T_I32); s.u8(T_I32); s.u8(T_I32); s.u8(T_I32); s.u8(T_I32); s.uleb(0);
++		s.u8(0x60); s.uleb(1); s.u8(T_F32); s.uleb(1); s.u8(T_F32);
++		WriteSection(mod, 1, s);
++	}
++	{
++		Emitter s;  // imports: shared memory e.m, table e.t
++		s.uleb(2);
++		s.str("e"); s.str("m"); s.u8(0x02); s.u8(0x03); s.uleb((uint32_t)__builtin_wasm_memory_size(0)); s.uleb(65536);
++		s.str("e"); s.str("t"); s.u8(0x01); s.u8(0x70); s.u8(0x00); s.uleb(0);
++		WriteSection(mod, 2, s);
++	}
++	{
++		Emitter s;
++		s.uleb(n);
++		for (uint32_t i = 0; i < n; i++) s.uleb(0);
++		WriteSection(mod, 3, s);
++	}
++	{
++		Emitter s;
++		s.uleb(n);
++		char name[16];
++		for (uint32_t i = 0; i < n; i++) {
++			snprintf(name, sizeof(name), "f%u", i);
++			s.str(name); s.u8(0x00); s.uleb(i);
++		}
++		WriteSection(mod, 7, s);
++	}
++	{
++		Emitter s;
++		s.uleb(n);
++		s.bytes(code.b);
++		WriteSection(mod, 10, s);
++	}
++
++	std::vector<int> slots(n);
++	for (uint32_t i = 0; i < n; i++)
++		slots[i] = ok[i].slot;
++	if (!irwasm_install(mod.b.data(), (int)mod.b.size(), slots.data(), (int)n)) {
++		stats[2]++;
++		mode = 0;
++		// Only this batch links to these slots: give them back, the blocks stay interpreted.
++		for (int slot : slots)
++			freeSlots_.push_back(slot);
++		return;
++	}
++	for (uint32_t i = 0; i < n; i++) {
++		entries_[ok[i].offset] = slots[i];
++		usedSlots_.push_back(slots[i]);
++		if ((size_t)slots[i] >= pure_.size())
++			pure_.resize(slots[i] + 1024, 0);
++		pure_[slots[i]] = ok[i].pure;
++	}
++	stats[0] += n;
++	codeBytes += (int)code.b.size();
++	stats[7] = (int)usedSlots_.size();
++}
++
++u32 IRWasmJit::Run(int func, MIPSState *mips, const IRInst *arena, u32 offset) {
++	runs++;
++	if (sliceMode_ != 2)
++		return ((IRWasmBlockFunc)(uintptr_t)func)(mips, arena);
++	// Verify mode compiles every block with the store journal: start it empty on every run.
++	*(u32 *)g_journal = 0;
++	if ((size_t)func >= pure_.size() || !pure_[func])
++		return ((IRWasmBlockFunc)(uintptr_t)func)(mips, arena);
++
++	// Verify: same start state through both, compare everything the block can touch in MIPSState.
++	// Everything up to debugCount: registers, pc, downcount, llBit... (the block can't touch the rest).
++	const size_t size = offsetof(MIPSState, debugCount);
++	alignas(16) static uint8_t before[2048], afterJit[2048];
++	static_assert(offsetof(MIPSState, debugCount) <= 2048, "verify buffers");
++	memcpy(before, (const void *)mips, size);
++	const IRInst *start = arena + offset;
++	u32 *journalCount = (u32 *)g_journal;
++	*journalCount = 0;
++	u32 pcJit = ((IRWasmBlockFunc)(uintptr_t)func)(mips, arena);
++	memcpy(afterJit, (const void *)mips, size);
++	// Keep what the JIT wrote, then undo its stores newest first.
++	const u32 stores = *journalCount;
++	for (u32 k = 0; k < stores; k++) {
++		u32 a;
++		memcpy(&a, g_journal + 16 + k * JOURNAL_ENTRY, 4);
++		memcpy(g_journalNew + 16 * k, Memory::base + a, 16);
++	}
++	for (u32 k = stores; k-- > 0;) {
++		u32 a;
++		memcpy(&a, g_journal + 16 + k * JOURNAL_ENTRY, 4);
++		memcpy(Memory::base + a, g_journal + 16 + k * JOURNAL_ENTRY + 16, 16);
++	}
++	memcpy((void *)mips, before, size);
++	// The interpreter's way through the same blocks, one at a time, until it's where the region stopped.
++	const u32 S_DC = (u32)offsetof(MIPSState, downcount) / 4, S_PC4 = (u32)offsetof(MIPSState, pc) / 4;
++	u32 pcInterp = 0;
++	for (int step = 0; step < 100000; step++) {
++		pcInterp = IRInterpret(mips, start);
++		if (mips->downcount <= (int)((const u32 *)afterJit)[S_DC])
++			break;
++		const u32 off = mips->space->IsValid4AlignedAddress(pcInterp) ? *mips->space->GetBlockShadowEntry(pcInterp) : 0;
++		if (off <= Memory::BLOCK_SHADOW_HOOK_NO_JIT)
++			break;
++		mips->pc = pcInterp;
++		start = arena + off;
++	}
++	// Exits inside a region don't store the pc, and the dispatcher is about to.
++	((u32 *)afterJit)[S_PC4] = mips->pc;
++	stats[3]++;
++	bool memOk = true;
++	for (u32 k = 0; k < stores && memOk; k++) {
++		u32 a;
++		memcpy(&a, g_journal + 16 + k * JOURNAL_ENTRY, 4);
++		if (memcmp(g_journalNew + 16 * k, Memory::base + a, 16) != 0) {
++			memOk = false;
++			emscripten_log(EM_LOG_ERROR, "IRWasmJit verify: arena %u memory differs at %08x (store %u of %u)", offset, a, k, stores);
++		}
++	}
++	if (!memOk || pcJit != pcInterp || memcmp(afterJit, (const void *)mips, size) != 0) {
++		stats[4]++;
++		if (stats[4] <= 20) {
++			const u32 *a = (const u32 *)afterJit;
++			const u32 *b = (const u32 *)mips;
++			for (size_t w = 0; w < size / 4; w++) {
++				if (a[w] != b[w]) {
++					ERROR_LOG(Log::JIT, "IRWasmJit verify: block %08x word %d jit %08x interp %08x (op %d)",
++						mips->pc, (int)w, a[w], b[w], (int)start->op);
++					emscripten_log(EM_LOG_ERROR, "IRWasmJit verify: arena %u word %d jit %08x interp %08x pc %08x/%08x",
++						offset, (int)w, a[w], b[w], pcJit, pcInterp);
++					break;
++				}
++			}
++			if (pcJit != pcInterp)
++				emscripten_log(EM_LOG_ERROR, "IRWasmJit verify: arena %u pc jit %08x interp %08x", offset, pcJit, pcInterp);
++		}
++		// Stop using this block.
++		entries_[offset] = NEVER;
++	}
++	return pcInterp;
++}
++
++}  // namespace MIPSComp
++
++extern "C" EMSCRIPTEN_KEEPALIVE void emuflow_wasmjit_mode(int m) {
++	MIPSComp::IRWasmJit::mode = m;
++}
++
++extern "C" EMSCRIPTEN_KEEPALIVE int emuflow_wasmjit_stat(int i) {
++	return i >= 0 && i < 8 ? MIPSComp::IRWasmJit::stats[i] : 0;
++}
++
++extern "C" EMSCRIPTEN_KEEPALIVE double emuflow_wasmjit_cpu_ms() { return MIPSComp::IRWasmJit::cpuMs; }
++extern "C" EMSCRIPTEN_KEEPALIVE int emuflow_wasmjit_runs() { return MIPSComp::IRWasmJit::runs; }
++extern "C" EMSCRIPTEN_KEEPALIVE int emuflow_wasmjit_op_count(int op) { return op >= 0 && op < 256 ? MIPSComp::g_opCounts[op] : 0; }
++
++extern "C" EMSCRIPTEN_KEEPALIVE double emuflow_wasmjit_syscall_ms() { return MIPSComp::IRWasmJit::syscallMs; }
++
++extern "C" EMSCRIPTEN_KEEPALIVE int emuflow_wasmjit_sys_snapshot() {
++	g_sysSnapshot.assign(g_sysStats.begin(), g_sysStats.end());
++	return (int)g_sysSnapshot.size();
++}
++extern "C" EMSCRIPTEN_KEEPALIVE int emuflow_wasmjit_sys_count(int i) { return g_sysSnapshot[i].second.count; }
++extern "C" EMSCRIPTEN_KEEPALIVE double emuflow_wasmjit_sys_ms(int i) { return g_sysSnapshot[i].second.ms; }
++extern "C" EMSCRIPTEN_KEEPALIVE const char *emuflow_wasmjit_sys_name(int i) {
++	const u32 key = g_sysSnapshot[i].first;
++	if (key & 0x80000000) {
++		const ReplacementTableEntry *f = GetReplacementFunc(key & 0x7FFFFFFF);
++		return f ? f->name : "?";
++	}
++	const u32 callno = (key >> 6) & 0xFFFFF;
++	const char *name = GetHLEFuncName((int)((callno & 0xFF000) >> 12), (int)(callno & 0xFFF));
++	return name ? name : "?";
++}
++
++extern int g_rtcSpinExtraCycles;
++extern "C" EMSCRIPTEN_KEEPALIVE void emuflow_rtc_extra(int n) { g_rtcSpinExtraCycles = n; }
++
++extern "C" EMSCRIPTEN_KEEPALIVE void emuflow_wasmjit_native(int m) { MIPSComp::g_wasmNativeMask = m; }
++extern "C" EMSCRIPTEN_KEEPALIVE void emuflow_wasmjit_region(int blocks, int ops) {
++	MIPSComp::IRWasmJit::regionBlocks = blocks;
++	MIPSComp::IRWasmJit::regionOps = ops;
++}
++extern "C" EMSCRIPTEN_KEEPALIVE int emuflow_wasmjit_region_stat(int i) { return i == 0 ? MIPSComp::IRWasmJit::regionTotal : MIPSComp::IRWasmJit::codeBytes; }
++extern "C" EMSCRIPTEN_KEEPALIVE void emuflow_wasmjit_threshold(int t) { MIPSComp::IRWasmJit::threshold = t; }
++
++#endif
+diff --git a/Core/MIPS/IR/IRWasmJit.h b/Core/MIPS/IR/IRWasmJit.h
+new file mode 100644
+index 0000000000..c86492d792
+--- /dev/null
++++ b/Core/MIPS/IR/IRWasmJit.h
+@@ -0,0 +1,101 @@
++#pragma once
++
++// IR -> WebAssembly backend for the Emscripten build (portado de xandps/ppsspp-wasm).
++//
++// Hot IR blocks are translated into WebAssembly functions with the same signature and semantics as
++// IRInterpret(MIPSState *, const IRInst *): they take the MIPS state and the IR arena base, run the block and
++// return the next PC. Batches of blocks become one module, compiled synchronously on the emulation thread and
++// installed in that thread's function table, so the dispatcher can call them through a plain function pointer.
++//
++// Ops that are slow anyway run through the interpreter one at a time, and the rest of the block stays native. Control
++// ops without a translation call IRInterpret from that instruction on, so a block is always correct. Mode 2 (verify) runs pure blocks (no stores, no fallbacks) through both and
++// compares the resulting state.
++
++#ifdef __EMSCRIPTEN__
++
++#include <cstdint>
++#include <unordered_set>
++#include <vector>
++
++#include "Common/CommonTypes.h"
++
++extern "C" double emscripten_get_now(void);
++
++struct IRInst;
++class MIPSState;
++
++namespace MIPSComp {
++
++class JitBlockTable;
++
++typedef u32 (*IRWasmBlockFunc)(MIPSState *mips, const IRInst *arena);
++
++// Time spent running the emulated CPU, for emuflow_wasmjit_cpu_ms.
++struct IRWasmCpuTimer {
++	double start = emscripten_get_now();
++	~IRWasmCpuTimer();
++};
++
++class IRWasmJit {
++public:
++	IRWasmJit() = default;
++	// Every savestate load destroys the JIT and makes a new one.
++	~IRWasmJit();
++	IRWasmJit(const IRWasmJit &) = delete;
++	IRWasmJit &operator=(const IRWasmJit &) = delete;
++
++	// Called once per CoreTiming slice from the dispatcher: checks the thread and compiles queued blocks.
++	void BeginSlice(JitBlockTable &blocks, const IRInst *arena, size_t arenaSize, MIPSState *mips);
++	// Forget all compiled code (IR arena cleared).
++	void Reset();
++
++	// Table index of the compiled block at this arena offset, or <= 0 when not compiled (counts the execution).
++	inline int Lookup(u32 offset) {
++		int32_t &e = entries_[offset];
++		if (e > 0)
++			return e;
++		if (e > -threshold) {
++			e--;
++		} else if (e <= -threshold && e != NEVER) {
++			e = NEVER;
++			pending_.push_back(offset);
++		}
++		return 0;
++	}
++
++	u32 Run(int func, MIPSState *mips, const IRInst *arena, u32 offset);
++
++	// Size of the table by arena offset, a power of two above the arena's limit of 4M instructions.
++	static constexpr u32 ENTRIES = 1 << 23;
++
++	static int mode;  // 0 = off (IR interpreter only), 1 = on, 2 = on + verify pure blocks
++	static int stats[8];
++	static int threshold;
++	static int regionBlocks, regionOps;  // limits of a region
++	static int regionTotal, codeBytes;   // blocks in the regions compiled, bytes of wasm
++	static double cpuMs;
++	static double syscallMs;
++	static int runs;
++
++private:
++	static constexpr int32_t NEVER = INT32_MIN;
++
++	void Flush(JitBlockTable &blocks, const IRInst *arena, MIPSState *mips);
++
++	int32_t *entries_ = nullptr;       // by IR arena offset: >0 table index, <=0 -executions, NEVER
++	size_t entriesUsed_ = 0;
++	void ClearEntries();
++	std::unordered_set<u32> inside_;   // arena offsets compiled as part of another block's region, not on their own
++	std::vector<u32> pending_;         // arena offsets waiting for compilation
++	std::vector<int> usedSlots_;       // table slots holding our functions (this thread's table)
++	std::vector<int> freeSlots_;
++	std::vector<uint8_t> pure_;        // by table slot: verifiable in mode 2
++	int token_ = 0;
++	int slicesSinceFlush_ = 0;
++	int lastMode_ = -1;
++	int sliceMode_ = 0;
++};
++
++}  // namespace MIPSComp
++
++#endif
+diff --git a/Core/MIPS/MIPS.cpp b/Core/MIPS/MIPS.cpp
+index 5793e20fda..7df60844ad 100644
+--- a/Core/MIPS/MIPS.cpp
++++ b/Core/MIPS/MIPS.cpp
+@@ -98,7 +98,7 @@ static inline void ARM32WriteFPSCR(u32 fpscr) {
+ // to read the register. Our bits are cleared in it, in case a JIT's asm stub had already set them.
+ // Only the CPU thread calls these.
+ static bool g_hostModeSaved = false;
+-#if PPSSPP_ARCH(SSE2)
++#if PPSSPP_ARCH(SSE2) && !defined(__EMSCRIPTEN__)
+ static u32 g_savedHostMode;
+ #elif PPSSPP_ARCH(ARM64)
+ static u64 g_savedHostMode;
+@@ -115,7 +115,7 @@ void ApplyHostRoundingMode(const MIPSState *mips) {
+ 	}
+ 	int rmode = fcr1Bits & 3;
+ 	bool ftz = (fcr1Bits & 0x01000000) != 0;
+-#if PPSSPP_ARCH(SSE2)
++#if PPSSPP_ARCH(SSE2) && !defined(__EMSCRIPTEN__)
+ 	if (!g_hostModeSaved) {
+ 		g_savedHostMode = _mm_getcsr() & ~0xE040;
+ 		g_hostModeSaved = true;
+@@ -165,7 +165,7 @@ void ApplyHostRoundingMode(const MIPSState *mips) {
+ void RestoreHostRoundingMode(bool force) {
+ 	if (!g_hostModeSaved) {
+ 		if (force) {
+-#if PPSSPP_ARCH(SSE2)
++#if PPSSPP_ARCH(SSE2) && !defined(__EMSCRIPTEN__)
+ 			_mm_setcsr(_mm_getcsr() & ~0xE040);
+ #elif PPSSPP_ARCH(ARM64)
+ 			ARM64WriteFPCR(ARM64ReadFPCR() & ~(7 << 22));
+@@ -178,7 +178,7 @@ void RestoreHostRoundingMode(bool force) {
+ 		return;
+ 	}
+ 	g_hostModeSaved = false;
+-#if PPSSPP_ARCH(SSE2)
++#if PPSSPP_ARCH(SSE2) && !defined(__EMSCRIPTEN__)
+ 	_mm_setcsr(g_savedHostMode);
+ #elif PPSSPP_ARCH(ARM64)
+ 	ARM64WriteFPCR(g_savedHostMode);
+diff --git a/ext/xxhash.h b/ext/xxhash.h
+index 79ead5f898..af2c5d9cb9 100644
+--- a/ext/xxhash.h
++++ b/ext/xxhash.h
+@@ -3878,7 +3878,7 @@ XXH_PUBLIC_API XXH64_hash_t XXH64_hashFromCanonical(XXH_NOESCAPE const XXH64_can
+ #  if defined(__ARM_NEON__) || defined(__ARM_NEON) \
+    || (defined(_M_ARM) && _M_ARM >= 7) \
+    || defined(_M_ARM64) || defined(_M_ARM64EC) \
+-   || (defined(__wasm_simd128__) && XXH_HAS_INCLUDE(<arm_neon.h>)) /* WASM SIMD128 via SIMDe */
++   || (defined(__wasm_simd128__) && !defined(__EMSCRIPTEN__) && XXH_HAS_INCLUDE(<arm_neon.h>)) /* WASM SIMD128 via SIMDe */
+ #    define inline __inline__  /* circumvent a clang bug */
+ #    include <arm_neon.h>
+ #    undef inline
+@@ -4009,7 +4009,7 @@ XXH_PUBLIC_API XXH64_hash_t XXH64_hashFromCanonical(XXH_NOESCAPE const XXH64_can
+ #  if ( \
+         defined(__ARM_NEON__) || defined(__ARM_NEON) /* gcc */ \
+      || defined(_M_ARM) || defined(_M_ARM64) || defined(_M_ARM64EC) /* msvc */ \
+-     || (defined(__wasm_simd128__) && XXH_HAS_INCLUDE(<arm_neon.h>)) /* wasm simd128 via SIMDe */ \
++     || (defined(__wasm_simd128__) && !defined(__EMSCRIPTEN__) && XXH_HAS_INCLUDE(<arm_neon.h>)) /* wasm simd128 via SIMDe */ \
+    ) && ( \
+         defined(_WIN32) || defined(__LITTLE_ENDIAN__) /* little endian only */ \
+     || (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) \
+diff --git a/libretro/LibretroGLContext.h b/libretro/LibretroGLContext.h
+index 3fd90a59ba..14e2bf7950 100644
+--- a/libretro/LibretroGLContext.h
++++ b/libretro/LibretroGLContext.h
+@@ -7,7 +7,9 @@
+ class LibretroGLContext : public LibretroHWRenderContext {
+ public:
+ 	LibretroGLContext()
+-#ifdef USING_GLES2
++#ifdef __EMSCRIPTEN__
++		: LibretroHWRenderContext(RETRO_HW_CONTEXT_OPENGLES3, 3, 0)
++#elif defined(USING_GLES2)
+ 		: LibretroHWRenderContext(RETRO_HW_CONTEXT_OPENGLES2)
+ #else
+ 		: LibretroHWRenderContext(RETRO_HW_CONTEXT_OPENGL)
+@@ -29,6 +31,7 @@ class LibretroGLContext : public LibretroHWRenderContext {
+ 	}
+ 
+ 	void ThreadStart() override { renderManager_->ThreadStart(draw_); }
++	bool ThreadFrameReady() override { return renderManager_->ThreadFrameReady(); }
+ 	bool ThreadFramePending() override { return renderManager_->HasQueuedThreadWork(); }
+ 	void ThreadEnd() override { renderManager_->ThreadEnd(); }
+ 
+diff --git a/libretro/LibretroGLCoreContext.h b/libretro/LibretroGLCoreContext.h
+index 3961a3db9b..6ba41e19b9 100644
+--- a/libretro/LibretroGLCoreContext.h
++++ b/libretro/LibretroGLCoreContext.h
+@@ -23,6 +23,7 @@ class LibretroGLCoreContext : public LibretroHWRenderContext {
+ 	}
+ 
+ 	void ThreadStart() override { renderManager_->ThreadStart(draw_); }
++	bool ThreadFrameReady() override { return renderManager_->ThreadFrameReady(); }
+ 	bool ThreadFramePending() override { return renderManager_->HasQueuedThreadWork(); }
+ 	void ThreadEnd() override { renderManager_->ThreadEnd(); }
+ 
+diff --git a/libretro/LibretroGraphicsContext.h b/libretro/LibretroGraphicsContext.h
+index d9e15a2084..55eb82d91a 100644
+--- a/libretro/LibretroGraphicsContext.h
++++ b/libretro/LibretroGraphicsContext.h
+@@ -39,6 +39,8 @@ class LibretroGraphicsContext : public GraphicsContext {
+ 	void Resize() override {}
+ 	// True if ThreadFrame() has queued work to run (emu thread backends only).
+ 	virtual bool ThreadFramePending() { return false; }
++	// emuflow-nowait: ThreadFrame() terminaria sem esperar a thread de emulação.
++	virtual bool ThreadFrameReady() { return true; }
+ 
+ 	// For a frontend that shares its context with us only while we hold a lock on it (D3D11 interface
+ 	// version 2). LockContext/UnlockContext nest. BeginFrameAccess is called at the top of retro_run, and
+diff --git a/libretro/Makefile b/libretro/Makefile
+index 13104a1ff0..ae33656e26 100644
+--- a/libretro/Makefile
++++ b/libretro/Makefile
+@@ -328,6 +328,8 @@ else ifeq ($(platform), emscripten)
+ 	GLES = 1
+ 	TARGET := $(TARGET_NAME)_libretro_emscripten.bc
+ 	PLATCFLAGS += -msimd128 -msse3 -mssse3 -msse4.1 -pthread -D__EMSCRIPTEN__ -DNO_MMAP
++	# O caminho NEON do xxhash 0.8.4 não compila no Emscripten 3.1.74; o de SSE2 vira SIMD do wasm.
++	PLATCFLAGS += -DXXH_VECTOR=1
+ 	PLATFORM_EXT = emscripten
+ 	STATIC_LINKING = 1
+ 
+diff --git a/libretro/Makefile.common b/libretro/Makefile.common
+index e9898c276e..580adbe0e8 100644
+--- a/libretro/Makefile.common
++++ b/libretro/Makefile.common
+@@ -290,6 +290,8 @@ SOURCES_C += \
+ COREFLAGS += -DSTACK_LINE_READER_BUFFER_SIZE=1024
+ COREFLAGS += -DHTTPS_NOT_AVAILABLE
+ 
++ifneq ($(platform), emscripten)
++
+ COREFLAGS += -DCHDR_SYSTEM_ZLIB -DCHDR_SYSTEM_ZSTD
+ INCFLAGS += -I$(EXTDIR)/libchdr/include
+ 
+@@ -311,6 +313,9 @@ SOURCES_C += \
+ 	$(EXTDIR)/libchdr/src/libchdr_flac.c \
+ 	$(EXTDIR)/libchdr/src/libchdr_huffman.c
+ 
++endif
++
++
+ INCFLAGS += -I$(EXTDIR)/at3_standalone
+ 
+ SOURCES_CXX += \
+@@ -781,6 +786,7 @@ SOURCES_CXX += \
+ 	       $(COREDIR)/FileLoaders/RetryingFileLoader.cpp \
+ 	       $(COREDIR)/FileLoaders/RamCachingFileLoader.cpp \
+ 	       $(COREDIR)/FileLoaders/LocalFileLoader.cpp \
++	       $(COREDIR)/FileLoaders/RemoteFileLoader.cpp \
+ 	       $(COREDIR)/FileLoaders/PS1EbootFileLoader.cpp \
+ 	       $(COREDIR)/FileLoaders/ZipFileLoader.cpp \
+ 	       $(COREDIR)/CoreTiming.cpp \
+@@ -946,6 +952,7 @@ SOURCES_CXX += \
+ 	       $(COREDIR)/MIPS/IR/IRCompVFPU.cpp \
+ 	       $(COREDIR)/MIPS/IR/IRInst.cpp \
+ 	       $(COREDIR)/MIPS/IR/IRInterpreter.cpp \
++	       $(COREDIR)/MIPS/IR/IRWasmJit.cpp \
+ 	       $(COREDIR)/MIPS/IR/IRJit.cpp \
+ 	       $(COREDIR)/MIPS/IR/IRNativeCommon.cpp \
+ 	       $(COREDIR)/MIPS/IR/IRPassSimplify.cpp \
+diff --git a/libretro/libretro.cpp b/libretro/libretro.cpp
+index 35ec39e380..adb9c17830 100644
+--- a/libretro/libretro.cpp
++++ b/libretro/libretro.cpp
+@@ -4,6 +4,7 @@
+ #include "ppsspp_config.h"
+ #include "libretro/LibretroVR.h"
+ #include <array>
++#include <algorithm>
+ #include <cstring>
+ #include <cassert>
+ #include <thread>
+@@ -516,12 +517,39 @@ static std::string map_psp_language_to_i18n_locale(int val)
+ }
+ 
+ static void check_dynamic_variables(CoreParameter &coreParam) {
++#ifdef __EMSCRIPTEN__
++   struct retro_throttle_state throttle = { RETRO_THROTTLE_NONE, 0.0f };
++   if (environ_cb(RETRO_ENVIRONMENT_GET_THROTTLE_STATE, &throttle)) {
++      switch (throttle.mode) {
++         case RETRO_THROTTLE_FAST_FORWARD:
++            if (throttle.rate > 0.0f) {
++               coreParam.fpsLimit       = FPSLimit::ANALOG;
++               coreParam.analogFpsLimit = (int)(throttle.rate + 0.5f);
++               coreParam.fastForward    = false;
++            } else {
++               coreParam.fpsLimit    = FPSLimit::NORMAL;
++               coreParam.fastForward = true;
++            }
++            break;
++         case RETRO_THROTTLE_SLOW_MOTION:
++            coreParam.fpsLimit       = FPSLimit::ANALOG;
++            coreParam.analogFpsLimit = std::max(1, (int)(throttle.rate + 0.5f));
++            coreParam.fastForward    = false;
++            break;
++         default:
++            coreParam.fpsLimit    = FPSLimit::NORMAL;
++            coreParam.fastForward = false;
++            break;
++      }
++   }
++#else
+    if (g_Config.bForceLagSync)
+    {
+       bool isFastForwarding;
+       if (environ_cb(RETRO_ENVIRONMENT_GET_FASTFORWARDING, &isFastForwarding))
+          coreParam.fastForward = isFastForwarding;
+    }
++#endif
+ }
+ 
+ extern int DefaultDepthRaster();
+@@ -580,7 +608,6 @@ static void check_variables(CoreParameter &coreParam)
+          g_Config.iLanguage = PSP_SYSTEMPARAM_LANGUAGE_CHINESE_SIMPLIFIED;
+    }
+ 
+-#ifndef __EMSCRIPTEN__
+    var.key = "ppsspp_cpu_core";
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+    {
+@@ -598,9 +625,6 @@ static void check_variables(CoreParameter &coreParam)
+        // to experiment in future iOS versions or something...
+        g_Config.iCpuCore = (int)CPUCore::IR_INTERPRETER;
+    }
+-#else
+-   g_Config.iCpuCore = (int)CPUCore::INTERPRETER;
+-#endif
+ 
+    var.key = "ppsspp_fast_memory";
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+@@ -642,6 +666,10 @@ static void check_variables(CoreParameter &coreParam)
+          g_Config.bForceLagSync = true;
+    }
+ 
++   var.key = "ppsspp_auto_cpu_clock";
++   if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
++      g_Config.bAutoCPUClock = !strcmp(var.value, "enabled");
++
+    var.key = "ppsspp_locked_cpu_speed";
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+       g_Config.iLockedCPUSpeed = atoi(var.value);
+@@ -1092,6 +1120,12 @@ static void check_variables(CoreParameter &coreParam)
+    else
+       g_Config.sProAdhocServer = changeProAdhocServer;
+ 
++   // emuflow-adhoc: o ad hoc passa sempre pelo relay, que o site atende no navegador.
++   g_Config.iAdhocServerRelayMode = (int)AdhocServerRelayMode::AlwaysOn;
++   g_Config.sProAdhocServer = "10.127.0.1";
++   g_Config.bEnableAdhocServer = false;
++   g_Config.bAdhocUseUdp = false;
++
+    g_Config.bTexHardwareScaling = g_Config.sTextureShaderName != "Off";
+ 
+    if (gpu && (g_Config.iTexScalingType != iTexScalingType_prev
+@@ -1252,6 +1286,8 @@ void retro_init(void)
+    // Builds the pointer to setting lookup, which sceReg's registry mapping uses.
+    g_Config.Init();
+    g_Config.Load("", "");
++   // emuflow-memstick: 16 GB zera a conta de espaço livre em 32 bits de jogos antigos (Sonic Rivals).
++   g_Config.iMemStickSizeGB = 9;
+    g_Config.iInternalResolution = 0;
+ 
+    // Log levels must be set after g_Config.Load
+@@ -1425,6 +1461,11 @@ namespace Libretro {
+    std::atomic<EmuThreadState> emuThreadState(EmuThreadState::DISABLED);
+ 
+    static std::thread emuThread;
++#ifdef __EMSCRIPTEN__
++}
++void EmuflowDeferredWait();  // Core/HLE/sceDisplay.cpp
++namespace Libretro {
++#endif
+    static void EmuFrame() {
+       ctx->SetRenderTarget();
+       Draw::DrawContext *draw = ctx->GetDrawContext();
+@@ -1470,6 +1511,9 @@ namespace Libretro {
+          draw->EndFrame();
+          draw->Present(Draw::PresentMode::FIFO);
+       }
++#ifdef __EMSCRIPTEN__
++      EmuflowDeferredWait();
++#endif
+    }
+ 
+    static void EmuThreadFunc() {
+@@ -1605,9 +1649,11 @@ bool retro_load_game(const struct retro_game_info *game) {
+ 
+    useEmuThread              = ctx->GetGPUCore() == GPUCORE_GLES;
+ 
+-   // default to interpreter to allow startup in platforms w/o JIT capability
+-   // TODO: I guess we should auto detect? And also, default to IR Interpreter...
++#ifdef __EMSCRIPTEN__
++   g_Config.iCpuCore         = (int)CPUCore::IR_INTERPRETER;
++#else
+    g_Config.iCpuCore         = (int)CPUCore::INTERPRETER;
++#endif
+ 
+    CoreParameter coreParam   = {};
+    coreParam.enableSound     = true;
+@@ -1704,7 +1750,7 @@ void retro_reset(void) {
+    }
+ }
+ 
+-static void retro_input(void) {
++static void retro_input(bool poll = true) {
+    unsigned i;
+    int16_t ret = 0;
+    // clang-format off
+@@ -1728,7 +1774,8 @@ static void retro_input(void) {
+    };
+    // clang-format on
+ 
+-   input_poll_cb();
++   if (poll)
++      input_poll_cb();
+ 
+    if (libretro_supports_bitmasks) {
+       ret = input_state_cb(0, RETRO_DEVICE_JOYPAD,
+@@ -1796,6 +1843,16 @@ static void retro_input(void) {
+    __CtrlSetAnalogXY(CTRL_STICK_RIGHT, x_right, y_right);
+ }
+ 
++#ifdef __EMSCRIPTEN__
++#include <emscripten/em_macros.h>
++// emuflow-lag: o site chama a cada botão, e ele chega à thread de emulação na hora, sem esperar o próximo quadro da
++// página. O retro_run continua lendo tudo, como antes.
++extern "C" EMSCRIPTEN_KEEPALIVE void emuflow_input_now(void) {
++   if (useEmuThread && !g_pendingBoot && input_state_cb && emuThreadState == EmuThreadState::RUNNING)
++      retro_input(false);
++}
++#endif
++
+ // Called every frame by retroarch.
+ void retro_run(void) {
+    // Hold the graphics context for the frame. SwapBuffers lets go of it before handing the frame over.
+@@ -1878,6 +1935,14 @@ void retro_run(void) {
+          EmuThreadStart();
+       }
+ 
++      // emuflow-nowait: sem quadro pronto, a thread do navegador não fica girando à espera dele e volta ao
++      // navegador, que mantém o último quadro na tela. Nada de video_cb(NULL): o RetroArch limparia a tela e desenharia
++      // uma textura vazia, e a imagem piscaria.
++      if (emuThreadState == EmuThreadState::RUNNING && !ctx->ThreadFrameReady()) {
++         upload_output_audio_buffer();
++         return;
++      }
++
+       if (!ctx->ThreadFrame()) {
+          // We're done processing the last frame from the emu thread.
+          VsyncSwapIntervalDetect();
+@@ -2124,6 +2189,8 @@ bool System_GetPropertyBool(SystemProperty prop) {
+       return (environ_cb(RETRO_ENVIRONMENT_GET_JIT_CAPABLE, &can_jit) && can_jit);
+ #elif defined(__SWITCH2__)
+       return Switch2JitAvailable();
++#elif defined(__EMSCRIPTEN__)
++      return false;
+ #else
+       return true;
+ #endif
+@@ -2163,13 +2230,16 @@ inline int16_t Clamp16(int32_t sample) {
+    return sample;
+ }
+ 
++volatile double g_emuflowAudio = 0.0;
+ void System_AudioPushSamples(const int32_t *audio, int numSamples, float volume) {
+    // We ignore volume here, because it's handled by libretro presumably.
+ 
+    if (!audio || numSamples <= 0)
+       return;
+ 
++   const double t0 = time_now_d();
+    std::lock_guard<std::mutex> lock(output_audio_buffer_mutex);
++   g_emuflowAudio = g_emuflowAudio + (time_now_d() - t0);
+ 
+    int32_t values = numSamples * 2; // stereo
+    if (output_audio_buffer.capacity - output_audio_buffer.size < values) {
+diff --git a/libretro/libretro_core_options.h b/libretro/libretro_core_options.h
+index 4ee024c01f..03a9f710a7 100644
+--- a/libretro/libretro_core_options.h
++++ b/libretro/libretro_core_options.h
+@@ -142,7 +142,11 @@ struct retro_core_option_v2_definition option_defs_us[] = {
+          { "Interpreter", NULL },
+          { NULL, NULL },
+       },
++#ifdef __EMSCRIPTEN__
++      "IR JIT"
++#else
+       "JIT"
++#endif
+    },
+    {
+       "ppsspp_fast_memory",
+@@ -189,6 +193,20 @@ struct retro_core_option_v2_definition option_defs_us[] = {
+       BOOL_OPTIONS,
+       "disabled"
+    },
++   {
++      "ppsspp_auto_cpu_clock",
++      "Lower CPU Clock When Slow",
++      NULL,
++      "When the device cannot keep up, the emulated CPU gets fewer cycles: fewer frames, but full speed and sound.",
++      NULL,
++      "system",
++      {
++         { "disabled", NULL },
++         { "enabled",  NULL },
++         { NULL, NULL },
++      },
++      "disabled"
++   },
+    {
+       "ppsspp_locked_cpu_speed",
+       "Locked CPU Speed",

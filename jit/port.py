@@ -362,10 +362,8 @@ s = rep(s, """	IRJit::ClearCache();
 #endif
 	arena_.clear();
 """)
-s = rep(s, """	MIPSState *mips = mips_;
-	while (mips->downcount >= 0) {
-		// The block's offset into the IR arena""", """	MIPSState *mips = mips_;
-#ifdef __EMSCRIPTEN__
+s = rep(s, """	while (mips->downcount >= 0) {
+		// The block's offset into the IR arena""", """#ifdef __EMSCRIPTEN__
 	// The Media Engine has its own memory, and the compiled code is tied to the main CPU's.
 	const IRWasmCpuTimer cpuTimer;
 	const bool useWasm = !profile && IRWasmJit::mode != 0 && !mips->IsMediaEngine();

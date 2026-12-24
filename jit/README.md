@@ -1,15 +1,25 @@
-# JIT de IR para WebAssembly (fora do core publicado)
+# JIT de IR para WebAssembly
 
-Porte do `IRWasmJit` de [xandps/ppsspp-wasm](https://github.com/xandps/ppsspp-wasm) (GPL, commit `aa60f45`) para o PPSSPP
-de `versions.env`. Fica aqui como experimento: **perdeu do interpretador** nas medições (decisão D100 da documentação do
-EmuFlow), então o core do site não o usa.
+O JIT **está no core publicado**. O código final fica em `patches/emuflow.patch` (`Core/MIPS/IR/IRWasmJit.cpp` e `.h`).
+Os scripts desta pasta são o histórico de como ele foi montado e não fazem parte da compilação.
 
-- `port.py`, `port_opt.py`: aplicam o porte a partir do clone em `/work/xandps` (`git clone --depth 1` do repositório acima).
-- `port_rtc.py`: a correção da espera ativa em `sceRtcGetCurrentTick`, que **está** no core publicado (e no patch).
-- `port_remote.py`: a leitura do disco sob demanda, que também **está** no core publicado (e no patch).
-- `../variant-jit.sh`: deixa o volume com o JIT. Depois: `run.sh build-core.sh` e `run.sh link.sh <nome> minasync jit`.
-- `../variant-final.sh`: levou a leitura sob demanda ao histórico do volume e gerou o patch. Já rodou; para voltar ao código publicado depois de `variant-jit.sh`, desfaça os arquivos do JIT com `git checkout`.
+A base é o `IRWasmJit` de [xandps/ppsspp-wasm](https://github.com/xandps/ppsspp-wasm) (GPL, commit `aa60f45`). Na primeira
+tentativa ele perdeu do interpretador (decisão D100 da documentação do EmuFlow). O que mudou desde então:
 
-Controles no console, com o core do JIT: `Module._emuflow_wasmjit_mode(0|1|2|3)` (desligado, ligado, verificando contra o
-interpretador, sem encadeamento), `_emuflow_wasmjit_threshold(n)`, `_emuflow_wasmjit_stat(i)` e a tabela de tempo por chamada
-de sistema (`_emuflow_wasmjit_sys_*`), que foi o que achou a espera ativa.
+- `port_mobile.py`: arredondamento, seno, cosseno, raiz inversa e mín/máx viram WebAssembly, e os registradores de ponto
+  flutuante ficam em locais `f32`.
+- `port_region.py`: blocos quentes e ligados entre si são compilados juntos, numa função só.
+- `port_bounds.py`: **o ganho decisivo no celular.** No Android, o Chrome compara cada acesso à memória com o tamanho dela.
+  Os módulos gerados passam a declarar o tamanho atual como mínimo e a usar endereços fixos para o estado da CPU, e o
+  navegador dispensa a conferência. No Mi 9, uma gravação cai de 0,90 ns para 0,28 ns.
+- `port_new_ops.py`: operações que entraram no PPSSPP oficial depois do porte.
+- `port.py`, `port_opt.py`: o porte original. `port_rtc.py`, `port_remote.py`: espera ativa e disco sob demanda.
+
+Descartado com medição: chamadas em cauda (`return_call`) e o tamanho das regiões (1, 12 ou 24 blocos dão o mesmo).
+
+Controles no console do navegador:
+
+- `Module._emuflow_wasmjit_mode(0|1|2|3)`: interpretador, JIT, JIT conferido contra o interpretador, JIT sem encadeamento.
+- `_emuflow_wasmjit_region(blocos, operações)`: tamanho das regiões.
+- `_emuflow_wasmjit_native(máscara)`: liga cada grupo de operações nativas.
+- `_emuflow_wasmjit_stat(i)`: contadores.

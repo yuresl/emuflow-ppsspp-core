@@ -26,6 +26,12 @@ if [ "$CHEEVOS" = 1 ]; then
   [ -f /cheevos/retroarch-cheevos.sh ] || { echo "cheevos: monte a pasta rcheevos em /cheevos"; exit 1; }
   tr -d '\r' < /cheevos/retroarch-cheevos.sh > /tmp/retroarch-cheevos.sh
   bash /tmp/retroarch-cheevos.sh /work/RetroArch /cheevos
+  # O PPSSPP traz o próprio rcheevos (12.5), e a ponte usa o do RetroArch (12.1). Os nomes que se repetem ganham
+  # um prefixo do lado do RetroArch, para cada um ficar com a sua versão.
+  find /work/ppsspp/ext/rcheevos -name '*.o' -print0 | xargs -0 /emsdk/upstream/bin/llvm-nm --defined-only --extern-only 2>/dev/null \
+    | awk 'NF == 3 && $3 ~ /^[A-Za-z_][A-Za-z0-9_]*$/ { print "#define " $3 " ejs_ra_" $3 }' | sort -u > /tmp/rc_rename.h
+  [ -s /tmp/rc_rename.h ] || { echo "cheevos: sem os objetos do rcheevos do PPSSPP (rode build-core.sh)"; exit 1; }
+  sed -i 's#-DRC_NO_THREADS#-DRC_NO_THREADS -include /tmp/rc_rename.h#' Makefile.emulatorjs
 fi
 rm -rf ffmpeg emulatorjs/*.bc
 cp -r /work/ppsspp/libretro/emscripten/build ffmpeg
